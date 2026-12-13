@@ -1,0 +1,389 @@
+//! Keyboard and raw relative mouse/spinner rotary input handler.
+//!
+//! USB arcade spinners (FightBox R5, SpinTrak, TurboTwist, custom optical encoders, etc.)
+//! report as standard relative X-axis HID mice. `DeviceEvent::MouseMotion` feeds directly
+//! into `FrameInput::rotary_delta` (mirroring Tempest 2000's native `rot_cum` path in `yak.s`)
+//! and also tracks raw pulse counts for the interactive `rotset` calibration screen.
+
+use winit::event::{ElementState, MouseButton};
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+use crate::game::FrameInput;
+
+pub struct InputState {
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+    fire_key: bool,
+    fire_mouse: bool,
+    jump_pressed: bool,
+    superzapper_pressed: bool,
+    start_pressed: bool,
+    up_pressed: bool,
+    down_pressed: bool,
+    left_pressed: bool,
+    right_pressed: bool,
+    toggle_view_pressed: bool,
+    toggle_rotary_pressed: bool,
+    tab_pressed: bool,
+    f1_pressed: bool,
+    f2_pressed: bool,
+    invert_pressed: bool,
+    snap_pressed: bool,
+    space_pressed: bool,
+    pause_pressed: bool,
+    mute_pressed: bool,
+    music_toggle_pressed: bool,
+    next_track_pressed: bool,
+    hires_toggle_pressed: bool,
+    any_input: bool,
+
+    // Player 2 Duel controls (A/D move, W fire, S shield)
+    p2_left: bool,
+    p2_right: bool,
+    p2_fire: bool,
+
+    // Typed letter for 3-letter initial entry
+    typed_char: Option<char>,
+
+    /// Raw accumulated relative X motion (in HID counts) since previous 60 Hz frame.
+    raw_rotary_accum: f32,
+    /// Lanes moved per raw HID mouse/spinner X count.
+    pub rotary_sensitivity: f32,
+    pub rotary_invert: bool,
+    pub rotary_lane_snap: bool,
+}
+
+impl InputState {
+    pub fn new() -> Self {
+        Self {
+            left: false,
+            right: false,
+            up: false,
+            down: false,
+            fire_key: false,
+            fire_mouse: false,
+            jump_pressed: false,
+            superzapper_pressed: false,
+            start_pressed: false,
+            up_pressed: false,
+            down_pressed: false,
+            left_pressed: false,
+            right_pressed: false,
+            toggle_view_pressed: false,
+            toggle_rotary_pressed: false,
+            tab_pressed: false,
+            f1_pressed: false,
+            f2_pressed: false,
+            invert_pressed: false,
+            snap_pressed: false,
+            space_pressed: false,
+            pause_pressed: false,
+            mute_pressed: false,
+            music_toggle_pressed: false,
+            next_track_pressed: false,
+            hires_toggle_pressed: false,
+            any_input: false,
+            p2_left: false,
+            p2_right: false,
+            p2_fire: false,
+            typed_char: None,
+            raw_rotary_accum: 0.0,
+            rotary_sensitivity: 0.025,
+            rotary_invert: false,
+            rotary_lane_snap: false,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: PhysicalKey, state: ElementState, repeat: bool) {
+        let PhysicalKey::Code(code) = key else {
+            return;
+        };
+        let down = state == ElementState::Pressed;
+        let fresh = down && !repeat;
+        if fresh {
+            self.any_input = true;
+            if let Some(ch) = keycode_to_alpha(code) {
+                self.typed_char = Some(ch);
+            }
+        }
+
+        match code {
+            KeyCode::ArrowLeft => {
+                self.left = down;
+                if fresh {
+                    self.left_pressed = true;
+                }
+            }
+            KeyCode::ArrowRight => {
+                self.right = down;
+                if fresh {
+                    self.right_pressed = true;
+                }
+            }
+            KeyCode::ArrowUp => {
+                self.up = down;
+                if fresh {
+                    self.up_pressed = true;
+                    self.jump_pressed = true;
+                }
+            }
+            KeyCode::ArrowDown => {
+                self.down = down;
+                if fresh {
+                    self.down_pressed = true;
+                }
+            }
+            KeyCode::KeyA => {
+                self.left = down;
+                self.p2_left = down;
+                if fresh {
+                    self.left_pressed = true;
+                }
+            }
+            KeyCode::KeyD => {
+                self.right = down;
+                self.p2_right = down;
+                if fresh {
+                    self.right_pressed = true;
+                }
+            }
+            KeyCode::KeyW => {
+                self.up = down;
+                self.p2_fire = down;
+                if fresh {
+                    self.up_pressed = true;
+                    self.jump_pressed = true;
+                }
+            }
+            KeyCode::KeyS => {
+                self.down = down;
+                if fresh {
+                    self.down_pressed = true;
+                    self.snap_pressed = true;
+                }
+            }
+            KeyCode::Space => {
+                self.fire_key = down;
+                if fresh {
+                    self.space_pressed = true;
+                }
+            }
+            KeyCode::KeyZ => {
+                self.fire_key = down;
+            }
+            KeyCode::KeyX => {
+                if fresh {
+                    self.jump_pressed = true;
+                }
+            }
+            KeyCode::KeyC | KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                if fresh {
+                    self.superzapper_pressed = true;
+                }
+            }
+            KeyCode::Enter => {
+                if fresh {
+                    self.start_pressed = true;
+                }
+            }
+            KeyCode::Tab => {
+                if fresh {
+                    self.tab_pressed = true;
+                }
+            }
+            KeyCode::F1 => {
+                if fresh {
+                    self.f1_pressed = true;
+                }
+            }
+            KeyCode::F2 => {
+                if fresh {
+                    self.f2_pressed = true;
+                }
+            }
+            KeyCode::KeyI => {
+                if fresh {
+                    self.invert_pressed = true;
+                }
+            }
+            KeyCode::KeyV => {
+                if fresh {
+                    self.toggle_view_pressed = true;
+                }
+            }
+            KeyCode::KeyR => {
+                if fresh {
+                    self.toggle_rotary_pressed = true;
+                }
+            }
+            KeyCode::KeyP => {
+                if fresh {
+                    self.pause_pressed = true;
+                }
+            }
+            KeyCode::KeyM => {
+                if fresh {
+                    self.mute_pressed = true;
+                }
+            }
+            KeyCode::KeyN => {
+                if fresh {
+                    self.music_toggle_pressed = true;
+                }
+            }
+            KeyCode::KeyT => {
+                if fresh {
+                    self.next_track_pressed = true;
+                }
+            }
+            KeyCode::KeyH => {
+                if fresh {
+                    self.hires_toggle_pressed = true;
+                }
+            }
+            KeyCode::BracketLeft => {
+                if fresh {
+                    self.rotary_sensitivity = (self.rotary_sensitivity * 0.8).clamp(0.002, 0.25);
+                }
+            }
+            KeyCode::BracketRight => {
+                if fresh {
+                    self.rotary_sensitivity = (self.rotary_sensitivity * 1.25).clamp(0.002, 0.25);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        let down = state == ElementState::Pressed;
+        if down {
+            self.any_input = true;
+        }
+        match button {
+            MouseButton::Left => {
+                self.fire_mouse = down;
+                if down {
+                    self.space_pressed = true;
+                }
+            }
+            MouseButton::Right => {
+                if down {
+                    self.jump_pressed = true;
+                }
+            }
+            MouseButton::Middle => {
+                if down {
+                    self.superzapper_pressed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Feed raw HID relative X motion (`dx`) from `DeviceEvent::MouseMotion`.
+    pub fn handle_rotary_motion(&mut self, dx: f64) {
+        self.raw_rotary_accum += dx as f32;
+    }
+
+    pub fn take_pause_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.pause_pressed)
+    }
+
+    pub fn take_mute_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.mute_pressed)
+    }
+
+    pub fn take_music_toggle_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.music_toggle_pressed)
+    }
+
+    pub fn take_next_track_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.next_track_pressed)
+    }
+
+    pub fn take_hires_toggle_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.hires_toggle_pressed)
+    }
+
+    /// Snapshot and clear per-frame edge-triggered inputs & accumulated rotary delta.
+    pub fn sample_frame(&mut self) -> FrameInput {
+        let raw_dx = std::mem::take(&mut self.raw_rotary_accum);
+        let sign = if self.rotary_invert { -1.0 } else { 1.0 };
+        let rotary_delta = raw_dx * self.rotary_sensitivity * sign;
+
+        FrameInput {
+            left: self.left,
+            right: self.right,
+            up: self.up,
+            down: self.down,
+            fire: self.fire_key || self.fire_mouse,
+            fire_pressed: std::mem::take(&mut self.space_pressed),
+            superzapper_pressed: std::mem::take(&mut self.superzapper_pressed),
+            jump_pressed: std::mem::take(&mut self.jump_pressed),
+            start_pressed: std::mem::take(&mut self.start_pressed),
+            up_pressed: std::mem::take(&mut self.up_pressed),
+            down_pressed: std::mem::take(&mut self.down_pressed),
+            left_pressed: std::mem::take(&mut self.left_pressed),
+            right_pressed: std::mem::take(&mut self.right_pressed),
+            toggle_view_pressed: std::mem::take(&mut self.toggle_view_pressed),
+            toggle_rotary_pressed: std::mem::take(&mut self.toggle_rotary_pressed),
+            tab_pressed: std::mem::take(&mut self.tab_pressed),
+            f1_pressed: std::mem::take(&mut self.f1_pressed),
+            f2_pressed: std::mem::take(&mut self.f2_pressed),
+            invert_pressed: std::mem::take(&mut self.invert_pressed),
+            snap_pressed: std::mem::take(&mut self.snap_pressed),
+            any_input: std::mem::take(&mut self.any_input),
+            p2_left: self.p2_left,
+            p2_right: self.p2_right,
+            p2_fire: self.p2_fire,
+            typed_char: self.typed_char.take(),
+            raw_rotary_dx: raw_dx,
+            rotary_delta,
+        }
+    }
+}
+
+fn keycode_to_alpha(code: KeyCode) -> Option<char> {
+    Some(match code {
+        KeyCode::KeyA => 'A',
+        KeyCode::KeyB => 'B',
+        KeyCode::KeyC => 'C',
+        KeyCode::KeyD => 'D',
+        KeyCode::KeyE => 'E',
+        KeyCode::KeyF => 'F',
+        KeyCode::KeyG => 'G',
+        KeyCode::KeyH => 'H',
+        KeyCode::KeyI => 'I',
+        KeyCode::KeyJ => 'J',
+        KeyCode::KeyK => 'K',
+        KeyCode::KeyL => 'L',
+        KeyCode::KeyM => 'M',
+        KeyCode::KeyN => 'N',
+        KeyCode::KeyO => 'O',
+        KeyCode::KeyP => 'P',
+        KeyCode::KeyQ => 'Q',
+        KeyCode::KeyR => 'R',
+        KeyCode::KeyS => 'S',
+        KeyCode::KeyT => 'T',
+        KeyCode::KeyU => 'U',
+        KeyCode::KeyV => 'V',
+        KeyCode::KeyW => 'W',
+        KeyCode::KeyX => 'X',
+        KeyCode::KeyY => 'Y',
+        KeyCode::KeyZ => 'Z',
+        KeyCode::Digit0 => '0',
+        KeyCode::Digit1 => '1',
+        KeyCode::Digit2 => '2',
+        KeyCode::Digit3 => '3',
+        KeyCode::Digit4 => '4',
+        KeyCode::Digit5 => '5',
+        KeyCode::Digit6 => '6',
+        KeyCode::Digit7 => '7',
+        KeyCode::Digit8 => '8',
+        KeyCode::Digit9 => '9',
+        _ => return None,
+    })
+}

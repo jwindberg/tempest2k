@@ -1,0 +1,13 @@
+[package]
+name = "tempest2k"
+version = "0.1.0"
+edition = "2024"
+description = "Tempest 2000 (1994 Atari Jaguar) native cross-platform Rust recreation"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+cpal = "0.15"
+
+[profile.release]
+strip = "symbols"
