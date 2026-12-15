@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tempest 2000
+Comment=Tempest 2000 (1994 Atari Jaguar) recreated in Rust
+Exec=tempest2k
+Icon=tempest2k
+Categories=Game;ArcadeGame;
+Terminal=false
