@@ -1,6 +1,5 @@
 /target
 reference/
 **/*.ppm
-**/*.png
 *.log
 .DS_Store
