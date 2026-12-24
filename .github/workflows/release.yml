@@ -113,5 +113,6 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "Tempest 2000 ${TAG}" \
             --generate-notes
