@@ -272,8 +272,13 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::GamepadButtonEvent;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
     use std::ptr;
+
+    #[repr(C)]
+    struct CFCallBacksOpaque {
+        _private: [u8; 0],
+    }
 
     type CFAllocatorRef = *const c_void;
     type CFDictionaryRef = *const c_void;
@@ -287,7 +292,7 @@ mod platform {
     type IOHIDElementRef = *mut c_void;
     type IOHIDValueRef = *mut c_void;
 
-    const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const K_HID_PAGE_GENERIC_DESKTOP: i32 = 0x01;
     const K_HID_USAGE_GD_JOYSTICK: i32 = 0x04;
     const K_HID_USAGE_GD_GAMEPAD: i32 = 0x05;
@@ -296,6 +301,9 @@ mod platform {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFTypeDictionaryKeyCallBacks: CFCallBacksOpaque;
+        static kCFTypeDictionaryValueCallBacks: CFCallBacksOpaque;
+        static kCFTypeArrayCallBacks: CFCallBacksOpaque;
         fn CFRelease(cf: *const c_void);
         fn CFSetGetCount(the_set: CFSetRef) -> isize;
         fn CFSetGetValues(the_set: CFSetRef, values: *mut *const c_void);
@@ -320,12 +328,12 @@ mod platform {
         );
         fn CFStringCreateWithCString(
             alloc: CFAllocatorRef,
-            c_str: *const i8,
+            c_str: *const c_char,
             encoding: u32,
         ) -> CFStringRef;
         fn CFNumberCreate(
             allocator: CFAllocatorRef,
-            the_type: i32,
+            the_type: isize,
             value_ptr: *const c_void,
         ) -> CFNumberRef;
     }
@@ -353,34 +361,41 @@ mod platform {
     }
 
     unsafe fn make_usage_dict(page: i32, usage: i32) -> CFMutableDictionaryRef {
-        let dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 2, ptr::null(), ptr::null());
-        let k_page = CFStringCreateWithCString(
-            kCFAllocatorDefault,
-            c"DeviceUsagePage".as_ptr(),
-            0x0800_0100, // kCFStringEncodingUTF8
-        );
-        let k_usage = CFStringCreateWithCString(
-            kCFAllocatorDefault,
-            c"DeviceUsage".as_ptr(),
-            0x0800_0100,
-        );
-        let n_page = CFNumberCreate(
-            kCFAllocatorDefault,
-            K_CF_NUMBER_SINT32_TYPE,
-            &page as *const i32 as *const c_void,
-        );
-        let n_usage = CFNumberCreate(
-            kCFAllocatorDefault,
-            K_CF_NUMBER_SINT32_TYPE,
-            &usage as *const i32 as *const c_void,
-        );
-        CFDictionarySetValue(dict, k_page, n_page);
-        CFDictionarySetValue(dict, k_usage, n_usage);
-        CFRelease(k_page);
-        CFRelease(k_usage);
-        CFRelease(n_page);
-        CFRelease(n_usage);
-        dict
+        unsafe {
+            let dict = CFDictionaryCreateMutable(
+                kCFAllocatorDefault,
+                2,
+                &raw const kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &raw const kCFTypeDictionaryValueCallBacks as *const c_void,
+            );
+            let k_page = CFStringCreateWithCString(
+                kCFAllocatorDefault,
+                c"DeviceUsagePage".as_ptr(),
+                0x0800_0100, // kCFStringEncodingUTF8
+            );
+            let k_usage = CFStringCreateWithCString(
+                kCFAllocatorDefault,
+                c"DeviceUsage".as_ptr(),
+                0x0800_0100,
+            );
+            let n_page = CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                &page as *const i32 as *const c_void,
+            );
+            let n_usage = CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                &usage as *const i32 as *const c_void,
+            );
+            CFDictionarySetValue(dict, k_page, n_page);
+            CFDictionarySetValue(dict, k_usage, n_usage);
+            CFRelease(k_page);
+            CFRelease(k_usage);
+            CFRelease(n_page);
+            CFRelease(n_usage);
+            dict
+        }
     }
 
     pub struct GamepadPoller {
@@ -397,7 +412,12 @@ mod platform {
                     let d1 = make_usage_dict(K_HID_PAGE_GENERIC_DESKTOP, K_HID_USAGE_GD_JOYSTICK);
                     let d2 = make_usage_dict(K_HID_PAGE_GENERIC_DESKTOP, K_HID_USAGE_GD_GAMEPAD);
                     let vals = [d1 as *const c_void, d2 as *const c_void];
-                    let arr = CFArrayCreate(kCFAllocatorDefault, vals.as_ptr(), 2, ptr::null());
+                    let arr = CFArrayCreate(
+                        kCFAllocatorDefault,
+                        vals.as_ptr(),
+                        2,
+                        &raw const kCFTypeArrayCallBacks as *const c_void,
+                    );
                     IOHIDManagerSetDeviceMatchingMultiple(mgr, arr);
                     CFRelease(arr);
                     CFRelease(d1 as *const c_void);
