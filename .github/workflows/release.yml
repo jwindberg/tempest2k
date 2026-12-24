@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-universal
+            os: macos-latest
+            target: universal-apple-darwin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS targets
+        if: matrix.name == 'macos-universal'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install Linux audio & windowing dev libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxkbcommon-dev libwayland-dev pkg-config
+
+      - name: Run unit tests
+        if: matrix.name != 'macos-universal'
+        run: cargo test --locked
+
+      - name: Build Linux release archive
+        if: matrix.name == 'linux-x86_64'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          STAGE="tempest2k-${TAG}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/tempest2k "$STAGE/"
+          cp -R assets "$STAGE/"
+          cp packaging/icon.png "$STAGE/"
+          cp TODO.md "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Build Windows release archive
+        if: matrix.name == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
+          $stage = "tempest2k-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\tempest2k.exe" "$stage\"
+          Copy-Item -Recurse "assets" "$stage\"
+          Copy-Item "packaging\icon.ico" "$stage\"
+          Copy-Item "TODO.md" "$stage\"
+          Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
+          "ASSET=$stage.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build macOS Universal .app release archive
+        if: matrix.name == 'macos-universal'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          mkdir -p dist-mac
+          UNIVERSAL=1 ./tools/make_mac_app.sh "$(pwd)/dist-mac"
+          OUT="tempest2k-${TAG}-macos-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist-mac/Tempest2000.app" "$OUT"
+          echo "ASSET=$OUT" >> "$GITHUB_ENV"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" artifacts/* \
+            --title "Tempest 2000 ${TAG}" \
+            --generate-notes

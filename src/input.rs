@@ -1,14 +1,16 @@
-//! Keyboard and raw relative mouse/spinner rotary input handler.
+//! Keyboard, mouse, and FightBox R5 USB arcade spinner & Sanwa button input handler.
 //!
-//! USB arcade spinners (FightBox R5, SpinTrak, TurboTwist, custom optical encoders, etc.)
-//! report as standard relative X-axis HID mice. `DeviceEvent::MouseMotion` feeds directly
-//! into `FrameInput::rotary_delta` (mirroring Tempest 2000's native `rot_cum` path in `yak.s`)
-//! and also tracks raw pulse counts for the interactive `rotset` calibration screen.
+//! Specifically supports the **FightBox R5 USB Arcade Spinner Controller** (Arduino Pro Micro
+//! HID `2341:8037`: Omron E6B2-CWZ6C high-resolution optical encoder on USB mouse X-axis +
+//! 10-button USB joystick for Sanwa OBSF-24/30 push buttons `b0, b1, b2, b3, b8, b9`), as well
+//! as any standard USB spinner, mouse, or keyboard.
 
 use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::game::FrameInput;
+use crate::gamepad::GamepadButtonEvent;
+use crate::highscores::SpinnerAxis;
 
 pub struct InputState {
     left: bool,
@@ -17,6 +19,7 @@ pub struct InputState {
     down: bool,
     fire_key: bool,
     fire_mouse: bool,
+    fire_pad: bool,
     jump_pressed: bool,
     superzapper_pressed: bool,
     start_pressed: bool,
@@ -31,6 +34,8 @@ pub struct InputState {
     f2_pressed: bool,
     invert_pressed: bool,
     snap_pressed: bool,
+    axis_pressed: bool,
+    calibrate_pressed: bool,
     space_pressed: bool,
     pause_pressed: bool,
     mute_pressed: bool,
@@ -38,8 +43,9 @@ pub struct InputState {
     next_track_pressed: bool,
     hires_toggle_pressed: bool,
     any_input: bool,
+    pad_used: bool,
 
-    // Player 2 Duel controls (A/D move, W fire, S shield)
+    // Player 2 Duel controls (A/D move, W fire)
     p2_left: bool,
     p2_right: bool,
     p2_fire: bool,
@@ -47,10 +53,12 @@ pub struct InputState {
     // Typed letter for 3-letter initial entry
     typed_char: Option<char>,
 
-    /// Raw accumulated relative X motion (in HID counts) since previous 60 Hz frame.
-    raw_rotary_accum: f32,
-    /// Lanes moved per raw HID mouse/spinner X count.
+    /// Raw accumulated relative X/Y motion (in HID counts) since previous 60 Hz frame.
+    raw_dx_accum: f32,
+    raw_dy_accum: f32,
+    /// Lanes moved per raw HID mouse/spinner count (`0.0005..=0.25` for 600–2400 CPR optical encoders).
     pub rotary_sensitivity: f32,
+    pub rotary_axis: SpinnerAxis,
     pub rotary_invert: bool,
     pub rotary_lane_snap: bool,
 }
@@ -64,6 +72,7 @@ impl InputState {
             down: false,
             fire_key: false,
             fire_mouse: false,
+            fire_pad: false,
             jump_pressed: false,
             superzapper_pressed: false,
             start_pressed: false,
@@ -78,6 +87,8 @@ impl InputState {
             f2_pressed: false,
             invert_pressed: false,
             snap_pressed: false,
+            axis_pressed: false,
+            calibrate_pressed: false,
             space_pressed: false,
             pause_pressed: false,
             mute_pressed: false,
@@ -85,12 +96,15 @@ impl InputState {
             next_track_pressed: false,
             hires_toggle_pressed: false,
             any_input: false,
+            pad_used: false,
             p2_left: false,
             p2_right: false,
             p2_fire: false,
             typed_char: None,
-            raw_rotary_accum: 0.0,
+            raw_dx_accum: 0.0,
+            raw_dy_accum: 0.0,
             rotary_sensitivity: 0.025,
+            rotary_axis: SpinnerAxis::X,
             rotary_invert: false,
             rotary_lane_snap: false,
         }
@@ -140,6 +154,7 @@ impl InputState {
                 self.p2_left = down;
                 if fresh {
                     self.left_pressed = true;
+                    self.axis_pressed = true;
                 }
             }
             KeyCode::KeyD => {
@@ -172,13 +187,22 @@ impl InputState {
             }
             KeyCode::KeyZ => {
                 self.fire_key = down;
+                if fresh {
+                    self.space_pressed = true;
+                }
             }
             KeyCode::KeyX => {
                 if fresh {
                     self.jump_pressed = true;
                 }
             }
-            KeyCode::KeyC | KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+            KeyCode::KeyC => {
+                if fresh {
+                    self.superzapper_pressed = true;
+                    self.calibrate_pressed = true;
+                }
+            }
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => {
                 if fresh {
                     self.superzapper_pressed = true;
                 }
@@ -245,12 +269,12 @@ impl InputState {
             }
             KeyCode::BracketLeft => {
                 if fresh {
-                    self.rotary_sensitivity = (self.rotary_sensitivity * 0.8).clamp(0.002, 0.25);
+                    self.rotary_sensitivity = (self.rotary_sensitivity * 0.8).clamp(0.0005, 0.25);
                 }
             }
             KeyCode::BracketRight => {
                 if fresh {
-                    self.rotary_sensitivity = (self.rotary_sensitivity * 1.25).clamp(0.002, 0.25);
+                    self.rotary_sensitivity = (self.rotary_sensitivity * 1.25).clamp(0.0005, 0.25);
                 }
             }
             _ => {}
@@ -283,9 +307,67 @@ impl InputState {
         }
     }
 
-    /// Feed raw HID relative X motion (`dx`) from `DeviceEvent::MouseMotion`.
-    pub fn handle_rotary_motion(&mut self, dx: f64) {
-        self.raw_rotary_accum += dx as f32;
+    /// Process USB joystick / FightBox R5 Sanwa push button events (`b0, b1, b2, b3, b8, b9`).
+    ///
+    /// Default FightBox R5 layout for Tempest 2000:
+    /// - `b0`: Fire (and Confirm / Calibration trigger in menus)
+    /// - `b1`: Superzapper (and 1-turn calibration trigger in F2)
+    /// - `b2` / `b3`: Jump (both side action buttons dedicated to Jump!)
+    /// - `b8`: Start game (on Title / Game Over / Scores) or Pause (in gameplay)
+    /// - `b9`: Open/Close Rotary Calibration (`F2`)
+    pub fn handle_gamepad_events(
+        &mut self,
+        events: &[GamepadButtonEvent],
+        held_mask: u32,
+        in_gameplay: bool,
+    ) {
+        for &ev in events {
+            if ev.pressed {
+                self.any_input = true;
+                self.pad_used = true;
+            }
+            match ev.button {
+                0 => {
+                    if ev.pressed {
+                        self.space_pressed = true;
+                    }
+                }
+                1 => {
+                    if ev.pressed {
+                        self.superzapper_pressed = true;
+                        self.calibrate_pressed = true;
+                    }
+                }
+                2 | 3 => {
+                    if ev.pressed {
+                        self.jump_pressed = true;
+                    }
+                }
+                4 | 8 => {
+                    if ev.pressed {
+                        if in_gameplay {
+                            self.pause_pressed = true;
+                        } else {
+                            self.start_pressed = true;
+                        }
+                    }
+                }
+                9 => {
+                    if ev.pressed {
+                        self.f2_pressed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Continuous held-fire for primary Sanwa Fire button (`b0`)
+        self.fire_pad = (held_mask & (1 << 0)) != 0;
+    }
+
+    /// Feed raw HID relative X/Y motion `(dx, dy)` from `DeviceEvent::MouseMotion`.
+    pub fn handle_rotary_motion(&mut self, dx: f64, dy: f64) {
+        self.raw_dx_accum += dx as f32;
+        self.raw_dy_accum += dy as f32;
     }
 
     pub fn take_pause_pressed(&mut self) -> bool {
@@ -310,16 +392,28 @@ impl InputState {
 
     /// Snapshot and clear per-frame edge-triggered inputs & accumulated rotary delta.
     pub fn sample_frame(&mut self) -> FrameInput {
-        let raw_dx = std::mem::take(&mut self.raw_rotary_accum);
+        let raw_dx = std::mem::take(&mut self.raw_dx_accum);
+        let raw_dy = std::mem::take(&mut self.raw_dy_accum);
+        let raw_axis = match self.rotary_axis {
+            SpinnerAxis::X => raw_dx,
+            SpinnerAxis::Y => raw_dy,
+            SpinnerAxis::Auto => {
+                if raw_dx.abs() >= raw_dy.abs() {
+                    raw_dx
+                } else {
+                    raw_dy
+                }
+            }
+        };
         let sign = if self.rotary_invert { -1.0 } else { 1.0 };
-        let rotary_delta = raw_dx * self.rotary_sensitivity * sign;
+        let rotary_delta = raw_axis * self.rotary_sensitivity * sign;
 
         FrameInput {
             left: self.left,
             right: self.right,
             up: self.up,
             down: self.down,
-            fire: self.fire_key || self.fire_mouse,
+            fire: self.fire_key || self.fire_mouse || self.fire_pad,
             fire_pressed: std::mem::take(&mut self.space_pressed),
             superzapper_pressed: std::mem::take(&mut self.superzapper_pressed),
             jump_pressed: std::mem::take(&mut self.jump_pressed),
@@ -335,12 +429,16 @@ impl InputState {
             f2_pressed: std::mem::take(&mut self.f2_pressed),
             invert_pressed: std::mem::take(&mut self.invert_pressed),
             snap_pressed: std::mem::take(&mut self.snap_pressed),
+            axis_pressed: std::mem::take(&mut self.axis_pressed),
+            calibrate_pressed: std::mem::take(&mut self.calibrate_pressed),
             any_input: std::mem::take(&mut self.any_input),
+            pad_used: std::mem::take(&mut self.pad_used),
             p2_left: self.p2_left,
             p2_right: self.p2_right,
             p2_fire: self.p2_fire,
             typed_char: self.typed_char.take(),
             raw_rotary_dx: raw_dx,
+            raw_rotary_dy: raw_dy,
             rotary_delta,
         }
     }

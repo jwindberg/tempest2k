@@ -7,7 +7,7 @@
 //! at full native pixel resolution with sub-pixel anti-aliasing and additive phosphor glow.
 
 use crate::assets::Assets;
-use crate::cry::{add_xrgb, cry_to_xrgb, lerp_xrgb};
+use crate::cry::{add_xrgb, cry_chroma_rgb, cry_to_xrgb, lerp_xrgb};
 use crate::generated_data::{FontDef, PolyModel};
 use crate::vecfont;
 
@@ -99,6 +99,8 @@ pub struct Framebuffer {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    /// Reusable scratch buffer for zero-allocation Melt-O-Vision feedback frames.
+    scratch: Vec<u32>,
 }
 
 impl Framebuffer {
@@ -109,6 +111,7 @@ impl Framebuffer {
             width: w,
             height: h,
             pixels: vec![0; w * h],
+            scratch: Vec::new(),
         }
     }
 
@@ -120,6 +123,9 @@ impl Framebuffer {
             self.height = h;
             self.pixels.resize(w * h, 0);
             self.pixels.fill(0);
+            if !self.scratch.is_empty() {
+                self.scratch.resize(w * h, 0);
+            }
         }
     }
 
@@ -150,29 +156,45 @@ impl Framebuffer {
 
     /// Authentic Jeff Minter Jaguar **Melt-O-Vision** (`fade`/`pmfade`) psychedelic feedback melt:
     /// smears & stretches existing pixels radially outward with gentle vertical ripple & decay.
+    /// Uses a reusable scratch buffer and fixed-point bitshift math (zero heap allocs, zero divisions).
     pub fn melt_o_vision(&mut self, tick: u32, decay_pct: u32) {
         let w = self.width;
         let h = self.height;
-        let prev = self.pixels.clone();
+        if self.scratch.len() != w * h {
+            self.scratch.resize(w * h, 0);
+        }
+        self.scratch.copy_from_slice(&self.pixels);
+
         let cx = w as f32 * 0.5;
         let cy = h as f32 * 0.5;
         let wave_phase = tick as f32 * 0.14;
-        let zoom = 0.965f32; // pulls pixels slightly inward from prev => visual outward radial melt!
-        let d = decay_pct.clamp(60, 99);
+        let wave_amp = 1.8 * self.scale();
+        // Fixed-point 16.16 zoom step (0.965 * 65536 = 63242)
+        const ZOOM_FP: i32 = 63242;
+        let d256 = ((decay_pct.clamp(60, 99) * 256) / 100).min(255);
+        let w_max = (w - 1) as i32;
+        let h_max = (h - 1) as i32;
+        let cx_fp = (cx * 65536.0) as i32;
 
         for y in 0..h {
-            let dy = (y as f32 - cy) * zoom;
-            let sx_wave = (y as f32 * 0.045 + wave_phase).sin() * (1.8 * self.scale());
-            let row = y * w;
+            let sy = ((cy + (y as f32 - cy) * 0.965) as i32).clamp(0, h_max) as usize;
+            let src_row = sy * w;
+            let dst_row = y * w;
+            let sx_wave_fp = ((y as f32 * 0.045 + wave_phase).sin() * wave_amp * 65536.0) as i32;
+            // Start x = 0: dx = -cx
+            let mut sx_fp = cx_fp + ((-cx * 0.965 * 65536.0) as i32) + sx_wave_fp;
             for x in 0..w {
-                let dx = (x as f32 - cx) * zoom + sx_wave;
-                let src_x = ((cx + dx) as i32).clamp(0, w as i32 - 1) as usize;
-                let src_y = ((cy + dy) as i32).clamp(0, h as i32 - 1) as usize;
-                let c = prev[src_y * w + src_x];
-                let r = (((c >> 16) & 0xFF) * d) / 100;
-                let g = (((c >> 8) & 0xFF) * d) / 100;
-                let b = ((c & 0xFF) * d) / 100;
-                self.pixels[row + x] = (r << 16) | (g << 8) | b;
+                let sx = (sx_fp >> 16).clamp(0, w_max) as usize;
+                let c = self.scratch[src_row + sx];
+                if c == 0 {
+                    self.pixels[dst_row + x] = 0;
+                } else {
+                    let r = (((c >> 16) & 0xFF) * d256) >> 8;
+                    let g = (((c >> 8) & 0xFF) * d256) >> 8;
+                    let b = ((c & 0xFF) * d256) >> 8;
+                    self.pixels[dst_row + x] = (r << 16) | (g << 8) | b;
+                }
+                sx_fp += ZOOM_FP;
             }
         }
     }
@@ -555,6 +577,10 @@ impl Framebuffer {
         let inv_total_h = 1.0 / total_h;
         let upper_h = p1.1 - p0.1;
         let lower_h = p2.1 - p1.1;
+        // Hoist CRY chromaticity lookup out of the inner pixel loop!
+        let (cr, cg, cb) = cry_chroma_rgb(cry_color);
+        let a256 = alpha + (alpha >> 7);
+        let inv_a = 256u32.saturating_sub(a256);
 
         for py in y_start..=y_end {
             let fy = py as f32;
@@ -594,15 +620,25 @@ impl Framebuffer {
 
             if alpha >= 255 {
                 for px in x0..=x1 {
-                    let col = cry_to_xrgb(cry_color, inten.clamp(0.0, 255.0) as u8);
-                    self.pixels[row + px as usize] = col;
+                    let yv = inten.clamp(0.0, 255.0) as u32;
+                    let r = (cr * yv) >> 8;
+                    let g = (cg * yv) >> 8;
+                    let b = (cb * yv) >> 8;
+                    self.pixels[row + px as usize] = (r << 16) | (g << 8) | b;
                     inten += di;
                 }
             } else {
                 for px in x0..=x1 {
-                    let col = cry_to_xrgb(cry_color, inten.clamp(0.0, 255.0) as u8);
+                    let yv = inten.clamp(0.0, 255.0) as u32;
+                    let sr = (cr * yv) >> 8;
+                    let sg = (cg * yv) >> 8;
+                    let sb = (cb * yv) >> 8;
                     let idx = row + px as usize;
-                    self.pixels[idx] = lerp_xrgb(self.pixels[idx], col, alpha);
+                    let dst = self.pixels[idx];
+                    let r = (((dst >> 16) & 0xFF) * inv_a + sr * a256) >> 8;
+                    let g = (((dst >> 8) & 0xFF) * inv_a + sg * a256) >> 8;
+                    let b = ((dst & 0xFF) * inv_a + sb * a256) >> 8;
+                    self.pixels[idx] = (r << 16) | (g << 8) | b;
                     inten += di;
                 }
             }

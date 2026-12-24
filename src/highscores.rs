@@ -26,9 +26,94 @@ impl ScoreEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpinnerMode {
+    Off,      // KEYBOARD ONLY
+    Toggle,   // HYBRID (R)
+    AlwaysOn, // SPINNER (R5)
+}
+
+impl SpinnerMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SpinnerMode::Off => "KEYBOARD ONLY",
+            SpinnerMode::Toggle => "HYBRID (R)",
+            SpinnerMode::AlwaysOn => "SPINNER (R5)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SpinnerMode::Off => SpinnerMode::Toggle,
+            SpinnerMode::Toggle => SpinnerMode::AlwaysOn,
+            SpinnerMode::AlwaysOn => SpinnerMode::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpinnerMode::Off => "off",
+            SpinnerMode::Toggle => "toggle",
+            SpinnerMode::AlwaysOn => "always_on",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "off" => SpinnerMode::Off,
+            "always_on" => SpinnerMode::AlwaysOn,
+            _ => SpinnerMode::Toggle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpinnerAxis {
+    X,
+    Y,
+    Auto,
+}
+
+impl SpinnerAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            SpinnerAxis::X => "X-AXIS",
+            SpinnerAxis::Y => "Y-AXIS",
+            SpinnerAxis::Auto => "AUTO",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SpinnerAxis::X => SpinnerAxis::Y,
+            SpinnerAxis::Y => SpinnerAxis::Auto,
+            SpinnerAxis::Auto => SpinnerAxis::X,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpinnerAxis::X => "x",
+            SpinnerAxis::Y => "y",
+            SpinnerAxis::Auto => "auto",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "y" => SpinnerAxis::Y,
+            "auto" => SpinnerAxis::Auto,
+            _ => SpinnerAxis::X,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RotarySettings {
     pub enabled: bool,
+    pub mode: SpinnerMode,
+    pub axis: SpinnerAxis,
+    /// Lanes moved per raw HID optical encoder count (`0.0005..=0.25`, supporting Omron 600–2400 CPR).
     pub sensitivity: f32,
     pub invert: bool,
     /// When true, claw gently centers onto the current lane when the spinner stops.
@@ -39,6 +124,8 @@ impl Default for RotarySettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: SpinnerMode::Off,
+            axis: SpinnerAxis::X,
             sensitivity: 0.025,
             invert: false,
             lane_snap: false,
@@ -150,6 +237,8 @@ impl EepromData {
         s.push_str(&format!("  \"hi_res\": {},\n", self.hi_res));
         s.push_str(&format!("  \"solid_web\": {},\n", self.solid_web));
         s.push_str(&format!("  \"rotary_enabled\": {},\n", self.rotary.enabled));
+        s.push_str(&format!("  \"spinner_mode\": \"{}\",\n", self.rotary.mode.as_str()));
+        s.push_str(&format!("  \"spinner_axis\": \"{}\",\n", self.rotary.axis.as_str()));
         s.push_str(&format!("  \"rotary_sensitivity\": {:.5},\n", self.rotary.sensitivity));
         s.push_str(&format!("  \"rotary_invert\": {},\n", self.rotary.invert));
         s.push_str(&format!("  \"rotary_lane_snap\": {},\n", self.rotary.lane_snap));
@@ -185,8 +274,17 @@ impl EepromData {
         if let Some(v) = parse_json_bool(text, "rotary_enabled") {
             data.rotary.enabled = v;
         }
+        if let Some(v) = parse_json_str(text, "spinner_mode") {
+            data.rotary.mode = SpinnerMode::from_str(v);
+            if data.rotary.mode == SpinnerMode::AlwaysOn {
+                data.rotary.enabled = true;
+            }
+        }
+        if let Some(v) = parse_json_str(text, "spinner_axis") {
+            data.rotary.axis = SpinnerAxis::from_str(v);
+        }
         if let Some(v) = parse_json_f32(text, "rotary_sensitivity") {
-            data.rotary.sensitivity = v.clamp(0.002, 0.25);
+            data.rotary.sensitivity = v.clamp(0.0005, 0.25);
         }
         if let Some(v) = parse_json_bool(text, "rotary_invert") {
             data.rotary.invert = v;

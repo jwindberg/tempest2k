@@ -129,6 +129,35 @@ struct MixerState {
     music_enabled: bool,
 }
 
+enum AudioCmd {
+    SetSong(Option<Arc<ModSong>>),
+    SetMusicEnabled(bool),
+    PlayVoice(ActiveVoice),
+}
+
+impl MixerState {
+    fn drain_commands(&mut self, queue: &Mutex<Vec<AudioCmd>>) {
+        let Ok(mut q) = queue.try_lock() else {
+            return;
+        };
+        if q.is_empty() {
+            return;
+        }
+        for cmd in q.drain(..) {
+            match cmd {
+                AudioCmd::SetSong(song) => self.mod_player.set_song(song),
+                AudioCmd::SetMusicEnabled(on) => self.music_enabled = on,
+                AudioCmd::PlayVoice(v) => {
+                    if self.voices.len() >= 16 {
+                        self.voices.remove(0);
+                    }
+                    self.voices.push(v);
+                }
+            }
+        }
+    }
+}
+
 pub struct AudioBank {
     pub mods: [Option<Arc<ModSong>>; 7],
     pub sfx: Vec<SfxSample>, // 30 entries (0..29) matching `samples/01`..`30`
@@ -193,8 +222,11 @@ impl AudioBank {
 
 pub struct AudioEngine {
     bank: AudioBank,
-    mixer: Arc<Mutex<MixerState>>,
+    /// Tiny lock-free-style command queue: held for nanoseconds by main/audio threads,
+    /// eliminating all mutex contention during `ModPlayer` synthesis!
+    cmd_queue: Arc<Mutex<Vec<AudioCmd>>>,
     muted: Arc<AtomicBool>,
+    music_enabled: bool,
     sample_rate: f64,
     current_track: Option<MusicTrack>,
     _stream: Option<Stream>,
@@ -204,42 +236,33 @@ impl AudioEngine {
     pub fn new(assets_dir: &Path) -> Self {
         let bank = AudioBank::load(assets_dir);
         let muted = Arc::new(AtomicBool::new(false));
+        let cmd_queue = Arc::new(Mutex::new(Vec::with_capacity(32)));
 
-        let (sample_rate, mixer, stream) = Self::init_stream(muted.clone());
+        let (sample_rate, stream) = Self::init_stream(cmd_queue.clone(), muted.clone());
         Self {
             bank,
-            mixer,
+            cmd_queue,
             muted,
+            music_enabled: true,
             sample_rate,
             current_track: None,
             _stream: stream,
         }
     }
 
-    fn init_stream(muted: Arc<AtomicBool>) -> (f64, Arc<Mutex<MixerState>>, Option<Stream>) {
+    fn init_stream(
+        cmd_queue: Arc<Mutex<Vec<AudioCmd>>>,
+        muted: Arc<AtomicBool>,
+    ) -> (f64, Option<Stream>) {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
             eprintln!("info: no audio output device found; running in silent mode");
-            let mixer = Arc::new(Mutex::new(MixerState {
-                mod_player: ModPlayer::new(44100.0),
-                voices: Vec::new(),
-                music_gain: 0.72,
-                sfx_gain: 0.85,
-                music_enabled: true,
-            }));
-            return (44100.0, mixer, None);
+            return (44100.0, None);
         };
 
         let Ok(supported) = device.default_output_config() else {
             eprintln!("info: could not query default audio config; running in silent mode");
-            let mixer = Arc::new(Mutex::new(MixerState {
-                mod_player: ModPlayer::new(44100.0),
-                voices: Vec::new(),
-                music_gain: 0.72,
-                sfx_gain: 0.85,
-                music_enabled: true,
-            }));
-            return (44100.0, mixer, None);
+            return (44100.0, None);
         };
 
         let sample_rate = supported.sample_rate().0 as f64;
@@ -247,23 +270,22 @@ impl AudioEngine {
         let sample_format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
 
-        let mixer = Arc::new(Mutex::new(MixerState {
+        // MixerState is exclusively owned by the real-time cpal audio callback thread!
+        let mut mixer = MixerState {
             mod_player: ModPlayer::new(sample_rate),
             voices: Vec::with_capacity(16),
             music_gain: 0.72,
             sfx_gain: 0.85,
             music_enabled: true,
-        }));
+        };
 
-        let mixer_cb = mixer.clone();
-        let muted_cb = muted.clone();
         let err_fn = |err| eprintln!("audio stream error: {}", err);
 
         let stream_res = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    fill_buffer_f32(data, channels, &mixer_cb, &muted_cb);
+                    fill_buffer_f32(data, channels, &mut mixer, &cmd_queue, &muted);
                 },
                 err_fn,
                 None,
@@ -271,7 +293,7 @@ impl AudioEngine {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
-                    fill_buffer_i16(data, channels, &mixer_cb, &muted_cb);
+                    fill_buffer_i16(data, channels, &mut mixer, &cmd_queue, &muted);
                 },
                 err_fn,
                 None,
@@ -279,14 +301,14 @@ impl AudioEngine {
             SampleFormat::U16 => device.build_output_stream(
                 &config,
                 move |data: &mut [u16], _| {
-                    fill_buffer_u16(data, channels, &mixer_cb, &muted_cb);
+                    fill_buffer_u16(data, channels, &mut mixer, &cmd_queue, &muted);
                 },
                 err_fn,
                 None,
             ),
             _ => {
                 eprintln!("info: unsupported audio sample format; running in silent mode");
-                return (sample_rate, mixer, None);
+                return (sample_rate, None);
             }
         };
 
@@ -294,13 +316,13 @@ impl AudioEngine {
             Ok(stream) => {
                 if let Err(err) = stream.play() {
                     eprintln!("warning: could not start audio stream: {}", err);
-                    return (sample_rate, mixer, None);
+                    return (sample_rate, None);
                 }
-                (sample_rate, mixer, Some(stream))
+                (sample_rate, Some(stream))
             }
             Err(err) => {
                 eprintln!("warning: could not open audio output stream: {}", err);
-                (sample_rate, mixer, None)
+                (sample_rate, None)
             }
         }
     }
@@ -311,8 +333,8 @@ impl AudioEngine {
         }
         self.current_track = Some(track);
         let song = self.bank.mods[track as usize].clone();
-        if let Ok(mut m) = self.mixer.lock() {
-            m.mod_player.set_song(song);
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            q.push(AudioCmd::SetSong(song));
         }
     }
 
@@ -336,11 +358,11 @@ impl AudioEngine {
     }
 
     pub fn toggle_music(&mut self) -> bool {
-        if let Ok(mut m) = self.mixer.lock() {
-            m.music_enabled = !m.music_enabled;
-            return m.music_enabled;
+        self.music_enabled = !self.music_enabled;
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            q.push(AudioCmd::SetMusicEnabled(self.music_enabled));
         }
-        true
+        self.music_enabled
     }
 
     pub fn play_event(&mut self, event: SoundEvent) {
@@ -407,17 +429,14 @@ impl AudioEngine {
         let gain_l = gain * ((1.0 - p) * 0.5).sqrt();
         let gain_r = gain * ((1.0 + p) * 0.5).sqrt();
 
-        if let Ok(mut m) = self.mixer.lock() {
-            if m.voices.len() >= 16 {
-                m.voices.remove(0);
-            }
-            m.voices.push(ActiveVoice {
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            q.push(AudioCmd::PlayVoice(ActiveVoice {
                 data: smp.data.clone(),
                 pos: 0.0,
                 step,
                 gain_l,
                 gain_r,
-            });
+            }));
         }
     }
 }
@@ -475,19 +494,17 @@ fn mix_frame(m: &mut MixerState) -> (f32, f32) {
 fn fill_buffer_f32(
     out: &mut [f32],
     channels: usize,
-    mixer: &Mutex<MixerState>,
+    m: &mut MixerState,
+    cmd_queue: &Mutex<Vec<AudioCmd>>,
     muted: &AtomicBool,
 ) {
+    m.drain_commands(cmd_queue);
     if muted.load(Ordering::Relaxed) || channels == 0 {
         out.fill(0.0);
         return;
     }
-    let Ok(mut m) = mixer.try_lock() else {
-        out.fill(0.0);
-        return;
-    };
     for frame in out.chunks_mut(channels) {
-        let (l, r) = mix_frame(&mut m);
+        let (l, r) = mix_frame(m);
         if channels == 1 {
             frame[0] = (l + r) * 0.5;
         } else {
@@ -503,19 +520,17 @@ fn fill_buffer_f32(
 fn fill_buffer_i16(
     out: &mut [i16],
     channels: usize,
-    mixer: &Mutex<MixerState>,
+    m: &mut MixerState,
+    cmd_queue: &Mutex<Vec<AudioCmd>>,
     muted: &AtomicBool,
 ) {
+    m.drain_commands(cmd_queue);
     if muted.load(Ordering::Relaxed) || channels == 0 {
         out.fill(0);
         return;
     }
-    let Ok(mut m) = mixer.try_lock() else {
-        out.fill(0);
-        return;
-    };
     for frame in out.chunks_mut(channels) {
-        let (l, r) = mix_frame(&mut m);
+        let (l, r) = mix_frame(m);
         if channels == 1 {
             frame[0] = (((l + r) * 0.5) * 32767.0) as i16;
         } else {
@@ -531,19 +546,17 @@ fn fill_buffer_i16(
 fn fill_buffer_u16(
     out: &mut [u16],
     channels: usize,
-    mixer: &Mutex<MixerState>,
+    m: &mut MixerState,
+    cmd_queue: &Mutex<Vec<AudioCmd>>,
     muted: &AtomicBool,
 ) {
+    m.drain_commands(cmd_queue);
     if muted.load(Ordering::Relaxed) || channels == 0 {
         out.fill(32768);
         return;
     }
-    let Ok(mut m) = mixer.try_lock() else {
-        out.fill(32768);
-        return;
-    };
     for frame in out.chunks_mut(channels) {
-        let (l, r) = mix_frame(&mut m);
+        let (l, r) = mix_frame(m);
         if channels == 1 {
             frame[0] = ((((l + r) * 0.5) * 0.5 + 0.5) * 65535.0) as u16;
         } else {

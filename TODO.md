@@ -41,9 +41,11 @@ Tracks completed milestones and remaining work to reach full 1994 Atari Jaguar T
 
 ---
 
-## Phase 4 — Physical FightBox R5 Spinner Tuning & Cross-Platform Packaging
-- [ ] **FightBox R5 Hardware Verification & Fine-Tuning (once controller arrives):**
-  - [ ] Measure exact raw pulses/revolution of the FightBox R5 optical dial in `F2` Rotary Calibration and set a tuned FightBox R5 preset.
-  - [ ] Verify all FightBox R5 arcade pushbuttons (Mouse Left/Right/Middle already bound to Fire/Jump/Superzapper; add USB HID gamepad/evdev button mapping if extra buttons report as joystick buttons).
-- [ ] **Cross-Platform Packaging (matching `loderunner` & `bdc`):**
-  - [ ] `tools/install.sh`, `tools/install.ps1`, `tools/install_desktop.sh`, `tools/make_mac_app.sh` and `packaging/` icons + `.desktop` / macOS `.app` bundle metadata.
+## Phase 4 — Physical FightBox R5 Spinner Support & Cross-Platform Packaging
+- [x] **FightBox R5 USB Arcade Spinner & Sanwa Button Driver (`src/gamepad.rs`, matching `../tempest`):**
+  - [x] Zero-dependency cross-platform USB joystick driver: Linux `/dev/input/js0..js7` hot-plug + `JSIOCGNAME`, Windows `winmm.dll` `joyGetPosEx`, macOS `IOKit` `IOHIDManager`.
+  - [x] Out-of-the-box FightBox R5 Sanwa button layout (`b0` Fire, `b1` Superzapper, `b2`/`b3` Jump, `b8` Start/Pause, `b9` Rotary Calibration) + auto-enabling `SPINNER (R5)` mode when starting from the FightBox R5.
+  - [x] `Web::cw_sign()` winding helper so spinning clockwise ALWAYS moves clockwise on closed webs and left-to-right on open webs.
+  - [x] Ultra-fine Omron E6B2-CWZ6C optical encoder sensitivity (`0.0005..=0.25`), dual-axis (`X`/`Y`/`AUTO`), live USB pad status & `[B0] [B1] [B2] [B3] [B8] [B9]` indicators, and **One-Turn Auto-Calibration Wizard** (`C` / `B1` in `F2` calibration screen).
+- [x] **Cross-Platform Packaging (matching `loderunner` & `bdc`):**
+  - [x] `tools/install.sh`, `tools/install.ps1`, `tools/install_desktop.sh`, `tools/make_mac_app.sh`, `packaging/` icons + `.desktop` / macOS `.app` bundle metadata, and `.github/workflows/release.yml` for Linux, Windows, and macOS Universal releases.

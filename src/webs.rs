@@ -89,6 +89,30 @@ impl Web {
         self.def.start_lane.min(self.num_lanes.saturating_sub(1))
     }
 
+    /// Return `+1.0` or `-1.0` so positive input (spinning FightBox R5 clockwise / pressing Right)
+    /// ALWAYS moves clockwise around closed webs and left-to-right across open webs.
+    pub fn cw_sign(&self) -> f32 {
+        if !self.def.connected {
+            if let (Some(first), Some(last)) = (self.verts.first(), self.verts.last()) {
+                if last.0 >= first.0 { 1.0 } else { -1.0 }
+            } else {
+                1.0
+            }
+        } else {
+            // Shoelace signed area in screen space (+X right, +Y down):
+            // positive area = CW vertex winding -> +1.0 moves CW;
+            // negative area = CCW vertex winding (e.g. web5 circle) -> -1.0 moves CW.
+            let n = self.verts.len();
+            let mut area2 = 0.0f32;
+            for i in 0..n {
+                let (x0, y0) = self.verts[i];
+                let (x1, y1) = self.verts[(i + 1) % n];
+                area2 += x0 * y1 - x1 * y0;
+            }
+            if area2 >= 0.0 { 1.0 } else { -1.0 }
+        }
+    }
+
     /// Wrap or clamp a floating-point lane coordinate depending on whether this web is closed.
     #[inline]
     pub fn normalize_lane_f(&self, lane_f: f32) -> f32 {
@@ -240,16 +264,16 @@ impl Web {
                     let is_player = lane == player_lane;
                     let is_pulsar = pulsar_lanes.get(lane).copied().unwrap_or(false);
 
+                    // Opaque Gouraud fill (equivalent brightness to 210/255 alpha over black,
+                    // avoiding ~500k read-modify-write alpha blends per frame!)
                     let (panel_col, near_i, far_i) = if is_pulsar {
                         let flash = if (tick / 2) % 2 == 0 { 0x0F } else { 0x88 };
-                        (flash, 220.0, 90.0)
+                        (flash, 185.0, 74.0)
                     } else if is_player {
-                        // Subtle bright highlight along the player's active lane
-                        (web_cry, 155.0, 48.0)
+                        (web_cry, 132.0, 40.0)
                     } else {
-                        // Alternating lane shade gives rich 3D depth like the Jaguar Gouraud web
-                        let shade = if lane % 2 == 0 { 112.0 } else { 88.0 };
-                        (web_cry, shade, 22.0)
+                        let shade = if lane % 2 == 0 { 94.0 } else { 72.0 };
+                        (web_cry, shade, 18.0)
                     };
 
                     fb.fill_quad_gouraud(
@@ -258,7 +282,7 @@ impl Web {
                         (fx1, fy1, far_i),
                         (fx0, fy0, far_i),
                         panel_col,
-                        210,
+                        255,
                     );
                 }
             }

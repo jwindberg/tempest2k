@@ -13,6 +13,7 @@ mod audio;
 mod bonus;
 mod cry;
 mod game;
+mod gamepad;
 mod generated_data;
 mod highscores;
 mod input;
@@ -36,15 +37,17 @@ use crate::assets::Assets;
 use crate::audio::{AudioEngine, MusicTrack};
 use crate::bonus::BonusKind;
 use crate::game::{Game, GameState};
+use crate::gamepad::GamepadPoller;
 use crate::highscores::EepromData;
 use crate::input::InputState;
 use crate::video::{Framebuffer, VIRTUAL_H, VIRTUAL_W};
 
 /// Default window scale (3x = 1152x720 crisp high-res display).
 const DEFAULT_SCALE: u32 = 3;
-/// Cap dynamic Hi-Res software render size at 1920x1200 for guaranteed 60 FPS.
-const MAX_HIRES_W: usize = 1920;
-const MAX_HIRES_H: usize = 1200;
+/// Cap Hi-Res software render size at crisp 720p HD (1152x720, 3x Jaguar) so maximized/HiDPI
+/// windows stay under ~2-3 ms/frame with generous VSync headroom!
+const MAX_HIRES_W: usize = 1152;
+const MAX_HIRES_H: usize = 720;
 /// Authentic 60 Hz Jaguar NTSC `Frame` cadence.
 const FRAME_DURATION: Duration = Duration::from_nanos(16_666_667);
 
@@ -54,6 +57,7 @@ struct CliOpts {
     rotary_mode: bool,
     hi_res_override: Option<bool>,
     bonus_round: Option<usize>,
+    perf: bool,
     screenshot: Option<String>,
     screenshot_title: Option<String>,
     screenshot_scores: Option<String>,
@@ -68,6 +72,7 @@ impl CliOpts {
             rotary_mode: false,
             hi_res_override: None,
             bonus_round: None,
+            perf: false,
             screenshot: None,
             screenshot_title: None,
             screenshot_scores: None,
@@ -82,9 +87,10 @@ impl CliOpts {
                     }
                 }
                 "--classic" => opts.classic_mode = true,
-                "--rotary" => opts.rotary_mode = true,
+                "--rotary" | "--spinner" => opts.rotary_mode = true,
                 "--lores" => opts.hi_res_override = Some(false),
                 "--hires" => opts.hi_res_override = Some(true),
+                "--perf" => opts.perf = true,
                 "--bonus" => {
                     if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                         opts.bonus_round = Some(v.clamp(1, 3));
@@ -121,9 +127,14 @@ struct App {
     hi_res: bool,
     game: Game,
     input: InputState,
+    gamepad: GamepadPoller,
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    last_surface_size: Option<(NonZeroU32, NonZeroU32)>,
     next_tick: Instant,
+    perf_enabled: bool,
+    last_frame_instant: Instant,
+    last_update_ms: f32,
     cursor_grabbed: bool,
     manual_track_override: Option<MusicTrack>,
     last_desired_music: Option<MusicTrack>,
@@ -136,8 +147,10 @@ impl App {
         let hi_res = opts.hi_res_override.unwrap_or(eeprom.hi_res);
         let mut input = InputState::new();
         input.rotary_sensitivity = eeprom.rotary.sensitivity;
+        input.rotary_axis = eeprom.rotary.axis;
         input.rotary_invert = eeprom.rotary.invert;
         input.rotary_lane_snap = eeprom.rotary.lane_snap;
+        let gamepad = GamepadPoller::new();
 
         let mut game = Game::with_eeprom(opts.start_level, opts.classic_mode, opts.rotary_mode, eeprom);
         if let Some(b) = opts.bonus_round {
@@ -160,9 +173,14 @@ impl App {
             hi_res,
             game,
             input,
+            gamepad,
             window: None,
             surface: None,
+            last_surface_size: None,
             next_tick: Instant::now(),
+            perf_enabled: opts.perf,
+            last_frame_instant: Instant::now(),
+            last_update_ms: 0.0,
             cursor_grabbed: false,
             manual_track_override: None,
             last_desired_music: Some(initial_music),
@@ -235,8 +253,11 @@ impl App {
         else {
             return;
         };
-        if surface.resize(win_w, win_h).is_err() {
-            return;
+        if self.last_surface_size != Some((win_w, win_h)) {
+            if surface.resize(win_w, win_h).is_err() {
+                return;
+            }
+            self.last_surface_size = Some((win_w, win_h));
         }
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
@@ -302,6 +323,8 @@ impl ApplicationHandler for App {
             softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
         self.window = Some(window);
         self.surface = Some(surface);
+        self.last_surface_size = None;
+        self.sync_fb_resolution();
         self.next_tick = Instant::now();
     }
 
@@ -311,9 +334,9 @@ impl ApplicationHandler for App {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta: (dx, _dy) } = event {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if self.game.rotary_enabled || self.game.state == GameState::RotarySetup {
-                self.input.handle_rotary_motion(dx);
+                self.input.handle_rotary_motion(dx, dy);
             }
         }
     }
@@ -359,10 +382,34 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 self.input.handle_mouse_button(button, state);
             }
-            WindowEvent::RedrawRequested => {
+            WindowEvent::Resized(_) => {
+                self.last_surface_size = None;
                 self.sync_fb_resolution();
+            }
+            WindowEvent::RedrawRequested => {
+                let t0 = Instant::now();
+                let gap_ms = t0.duration_since(self.last_frame_instant).as_secs_f32() * 1000.0;
+                self.last_frame_instant = t0;
                 self.game.render(&mut self.fb, &self.assets);
+                let t1 = Instant::now();
                 self.present();
+                let t2 = Instant::now();
+                if self.perf_enabled {
+                    let render_ms = t1.duration_since(t0).as_secs_f32() * 1000.0;
+                    let present_ms = t2.duration_since(t1).as_secs_f32() * 1000.0;
+                    if gap_ms > 22.0 || render_ms > 8.0 || self.last_update_ms > 4.0 {
+                        eprintln!(
+                            "[PERF] gap={:5.1}ms  upd={:4.2}ms  ren={:5.2}ms  pres={:5.2}ms  fb={}x{}  state={:?}",
+                            gap_ms,
+                            self.last_update_ms,
+                            render_ms,
+                            present_ms,
+                            self.fb.width,
+                            self.fb.height,
+                            self.game.state
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -371,6 +418,25 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.next_tick {
+            let upd_t0 = Instant::now();
+            // Poll FightBox R5 / USB joystick buttons every 60 Hz frame
+            let pad_events = self.gamepad.poll();
+            let in_gameplay = matches!(
+                self.game.state,
+                GameState::Playing
+                    | GameState::WebZoomIn
+                    | GameState::WebWarpOut
+                    | GameState::ClawCaptured
+                    | GameState::BonusRound
+            );
+            self.input
+                .handle_gamepad_events(&pad_events, self.gamepad.held_mask(), in_gameplay);
+            self.game.set_gamepad_status(
+                self.gamepad.is_connected(),
+                self.gamepad.device_name(),
+                self.gamepad.held_mask(),
+            );
+
             if self.input.take_pause_pressed()
                 && matches!(
                     self.game.state,
@@ -422,9 +488,10 @@ impl ApplicationHandler for App {
                 );
             }
 
-            // Keep live rotary sensitivity synced between `[`/`]` hotkeys & `rotset` screen
+            // Keep live rotary sensitivity & axis synced between `[`/`]` hotkeys & `rotset` screen
             if self.game.state == GameState::RotarySetup {
                 self.input.rotary_sensitivity = self.game.cal_sensitivity;
+                self.input.rotary_axis = self.game.spinner_axis;
                 self.input.rotary_invert = self.game.cal_invert;
                 self.input.rotary_lane_snap = self.game.rotary_lane_snap;
             } else {
@@ -438,14 +505,16 @@ impl ApplicationHandler for App {
             // Sync rotary settings back to input after `RotarySetup` updates
             if self.game.state == GameState::RotarySetup {
                 self.input.rotary_sensitivity = self.game.cal_sensitivity;
+                self.input.rotary_axis = self.game.spinner_axis;
                 self.input.rotary_invert = self.game.cal_invert;
                 self.input.rotary_lane_snap = self.game.rotary_lane_snap;
             }
 
-            // Persist EEPROM whenever high scores, unlocked keys, or settings changed
+            // Persist EEPROM asynchronously on a background thread so disk I/O NEVER stalls a frame!
             if self.game.eeprom_dirty {
                 self.game.eeprom_dirty = false;
-                self.game.eeprom.save();
+                let snapshot = self.game.eeprom.clone();
+                std::thread::spawn(move || snapshot.save());
             }
 
             // Sync music track on state/level transitions
@@ -465,11 +534,13 @@ impl ApplicationHandler for App {
             }
 
             self.sync_cursor_grab();
+            self.last_update_ms = upd_t0.elapsed().as_secs_f32() * 1000.0;
             if let Some(win) = &self.window {
                 win.request_redraw();
             }
+            // Pace smoothly from `now` if slightly behind so we never beat against compositor VSync
             self.next_tick += FRAME_DURATION;
-            if now > self.next_tick + FRAME_DURATION * 4 {
+            if now > self.next_tick + FRAME_DURATION {
                 self.next_tick = now + FRAME_DURATION;
             }
         }
@@ -517,7 +588,10 @@ fn main() {
     if let Some(path) = opts.screenshot_rotset {
         let assets = Assets::load();
         let mut fb = Framebuffer::new(shot_w, shot_h);
+        let mut pad = GamepadPoller::new();
+        let _ = pad.poll();
         let mut game = Game::new(opts.start_level, opts.classic_mode, true);
+        game.set_gamepad_status(pad.is_connected(), pad.device_name(), pad.held_mask());
         game.open_rotary_setup();
         game.update(game::FrameInput {
             raw_rotary_dx: 42.0,
@@ -604,16 +678,17 @@ mod tests {
 
     #[test]
     fn rotary_input_wraps_closed_web_and_clamps_open_web() {
+        // Level 1 is web5 (circle, CCW winding -> cw_sign() = -1.0, so +1.0 CW wraps 0.5 -> 15.5)
         let mut g_closed = Game::new(1, false, true);
         g_closed.start_immediately_at_level(1);
-        g_closed.claw_lane_f = 15.5;
+        g_closed.claw_lane_f = 0.5;
         g_closed.update(game::FrameInput {
             rotary_delta: 1.0,
             ..Default::default()
         });
         assert!(
-            g_closed.claw_lane_f < 1.0,
-            "closed web should wrap past lane 15, got {}",
+            g_closed.claw_lane_f > 15.0,
+            "closed CCW web should move clockwise and wrap past lane 0 to 15.5, got {}",
             g_closed.claw_lane_f
         );
 
@@ -726,7 +801,53 @@ mod tests {
             raw_rotary_dx: 100.0,
             ..Default::default()
         });
-        assert!((g.cal_total_pulses - 100.0).abs() < 1e-3);
+        assert!((g.cal_total_dx - 100.0).abs() < 1e-3);
         assert!((g.claw_lane_f - before_lane).abs() > 0.1);
+
+        // One-turn auto-calibration wizard (e.g. 1200 CPR Omron optical encoder!)
+        g.update(game::FrameInput {
+            calibrate_pressed: true,
+            ..Default::default()
+        });
+        assert!(g.cal_wizard_active);
+        g.update(game::FrameInput {
+            raw_rotary_dx: 1200.0,
+            ..Default::default()
+        });
+        g.update(game::FrameInput {
+            fire_pressed: true,
+            ..Default::default()
+        });
+        assert!(!g.cal_wizard_active);
+        assert!((g.cal_sensitivity - (16.0 / 1200.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fightbox_r5_gamepad_buttons_trigger_t2k_actions() {
+        use crate::gamepad::GamepadButtonEvent;
+
+        let mut inp = InputState::new();
+        inp.handle_gamepad_events(
+            &[
+                GamepadButtonEvent { button: 0, pressed: true },
+                GamepadButtonEvent { button: 1, pressed: true },
+                GamepadButtonEvent { button: 2, pressed: true },
+                GamepadButtonEvent { button: 9, pressed: true },
+            ],
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 9),
+            true,
+        );
+        let fi = inp.sample_frame();
+        assert!(fi.fire && fi.fire_pressed, "b0 should fire");
+        assert!(fi.superzapper_pressed, "b1 should trigger superzapper");
+        assert!(fi.jump_pressed, "b2 should trigger jump");
+        assert!(fi.f2_pressed, "b9 should open rotary calibration");
+        assert!(fi.pad_used);
+
+        // Verify b3 also maps to Jump (both side buttons b2 & b3 = Jump)
+        inp.handle_gamepad_events(&[GamepadButtonEvent { button: 3, pressed: true }], 1 << 3, true);
+        let fi2 = inp.sample_frame();
+        assert!(fi2.jump_pressed, "b3 should also trigger jump");
+        assert!(!fi2.superzapper_pressed, "b3 should not duplicate superzapper");
     }
 }

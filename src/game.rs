@@ -30,7 +30,7 @@ use crate::generated_data::{
     MODEL_SCLAW4, MODEL_SCLAW5, MODEL_SCLAW6, MODEL_SCLAW7, MODEL_SPULS1, MODEL_SPULS2,
     MODEL_SPULS3, MODEL_SPULS4, MODEL_SPULS5, MODEL_SPULS6, WAVES_T2K, WAVES_TRAD,
 };
-use crate::highscores::EepromData;
+use crate::highscores::{EepromData, SpinnerAxis, SpinnerMode};
 use crate::video::{Camera, Framebuffer, VIRTUAL_H, VIRTUAL_W, Vec3};
 use crate::webs::{FLIPPER_CRY_COLORS, WEB_FAR_Z, WEB_NEAR_Z, Web};
 
@@ -57,12 +57,16 @@ pub struct FrameInput {
     pub f2_pressed: bool,
     pub invert_pressed: bool,
     pub snap_pressed: bool,
+    pub axis_pressed: bool,
+    pub calibrate_pressed: bool,
     pub any_input: bool,
+    pub pad_used: bool,
     pub p2_left: bool,
     pub p2_right: bool,
     pub p2_fire: bool,
     pub typed_char: Option<char>,
     pub raw_rotary_dx: f32,
+    pub raw_rotary_dy: f32,
     /// Direct rotary/spinner delta in lane units (`rot_cum` in `yak.s:13536`).
     pub rotary_delta: f32,
 }
@@ -303,11 +307,21 @@ pub struct Game {
     pub initials_cursor: usize,
     pub last_rank_idx: Option<usize>,
 
-    // Rotary calibration live telemetry (`rotset`)
-    pub cal_total_pulses: f32,
+    // Rotary calibration live telemetry (`rotset`) & FightBox R5 status
+    pub spinner_mode: SpinnerMode,
+    pub spinner_axis: SpinnerAxis,
+    pub cal_total_dx: f32,
+    pub cal_total_dy: f32,
     pub cal_last_dx: f32,
+    pub cal_last_dy: f32,
     pub cal_sensitivity: f32,
     pub cal_invert: bool,
+    pub cal_wizard_active: bool,
+    pub cal_wizard_dx: f32,
+    pub cal_wizard_dy: f32,
+    pub pad_connected: bool,
+    pub pad_name: String,
+    pub pad_held_mask: u32,
 
     // Progression & Score
     pub level: usize,
@@ -403,7 +417,15 @@ impl Game {
         let n_lanes = web.num_lanes;
         let high_score = eeprom.top_score();
         let solid = if classic_mode { false } else { eeprom.solid_web };
-        let rot_on = rotary_enabled || eeprom.rotary.enabled;
+        // Default to spinner OFF on startup unless `--spinner`/`--rotary` was explicitly passed.
+        // Saved calibration (sensitivity, axis, invert, lane_snap) is still preserved from EEPROM!
+        let spinner_mode = if rotary_enabled {
+            SpinnerMode::AlwaysOn
+        } else {
+            SpinnerMode::Off
+        };
+        let rot_on = rotary_enabled;
+        let spinner_axis = eeprom.rotary.axis;
         let cal_sens = eeprom.rotary.sensitivity;
         let cal_inv = eeprom.rotary.invert;
         let lane_snap = eeprom.rotary.lane_snap;
@@ -427,10 +449,20 @@ impl Game {
             initials_buf: ['Y', 'A', 'K'],
             initials_cursor: 0,
             last_rank_idx: None,
-            cal_total_pulses: 0.0,
+            spinner_mode,
+            spinner_axis,
+            cal_total_dx: 0.0,
+            cal_total_dy: 0.0,
             cal_last_dx: 0.0,
+            cal_last_dy: 0.0,
             cal_sensitivity: cal_sens,
             cal_invert: cal_inv,
+            cal_wizard_active: false,
+            cal_wizard_dx: 0.0,
+            cal_wizard_dy: 0.0,
+            pad_connected: false,
+            pad_name: String::new(),
+            pad_held_mask: 0,
             level: lvl,
             title_start_level: lvl,
             score: 0,
@@ -550,11 +582,22 @@ impl Game {
         self.pending_sounds.push(SoundEvent::WarpZoom);
     }
 
+    pub fn set_gamepad_status(&mut self, connected: bool, name: Option<&str>, held_mask: u32) {
+        self.pad_connected = connected;
+        self.pad_name = name.unwrap_or("").to_string();
+        self.pad_held_mask = held_mask;
+    }
+
     pub fn open_rotary_setup(&mut self) {
         self.web = Web::for_level(1); // Circle web (`web5`) is ideal for spinner testing!
         self.claw_lane_f = self.web.start_lane() as f32 + 0.5;
-        self.cal_total_pulses = 0.0;
+        self.cal_total_dx = 0.0;
+        self.cal_total_dy = 0.0;
         self.cal_last_dx = 0.0;
+        self.cal_last_dy = 0.0;
+        self.cal_wizard_active = false;
+        self.cal_wizard_dx = 0.0;
+        self.cal_wizard_dy = 0.0;
         self.state = GameState::RotarySetup;
     }
 
@@ -687,17 +730,21 @@ impl Game {
             );
         }
         if input.toggle_rotary_pressed && self.state != GameState::EnterInitials {
-            self.rotary_enabled = !self.rotary_enabled;
-            self.eeprom.rotary.enabled = self.rotary_enabled;
-            self.eeprom_dirty = true;
-            self.add_banner(
-                if self.rotary_enabled {
-                    "ROTARY SPINNER ON".into()
+            if self.state == GameState::RotarySetup {
+                self.spinner_mode = self.spinner_mode.next();
+                self.rotary_enabled = self.spinner_mode != SpinnerMode::Off;
+            } else {
+                self.rotary_enabled = !self.rotary_enabled;
+                self.spinner_mode = if self.rotary_enabled {
+                    SpinnerMode::AlwaysOn
                 } else {
-                    "ROTARY SPINNER OFF".into()
-                },
-                75,
-            );
+                    SpinnerMode::Toggle
+                };
+            }
+            self.eeprom.rotary.enabled = self.rotary_enabled;
+            self.eeprom.rotary.mode = self.spinner_mode;
+            self.eeprom_dirty = true;
+            self.add_banner(format!("SPINNER: {}", self.spinner_mode.label()), 75);
         }
         if input.f2_pressed && self.state != GameState::EnterInitials {
             if self.state == GameState::RotarySetup {
@@ -838,6 +885,12 @@ impl Game {
         };
 
         if input.start_pressed || input.fire_pressed {
+            // If started via FightBox R5 USB button, enable spinner for this session only
+            // (without overriding the spinner-off startup default in EEPROM).
+            if input.pad_used {
+                self.rotary_enabled = true;
+                self.spinner_mode = SpinnerMode::AlwaysOn;
+            }
             self.pending_sounds.push(SoundEvent::VoiceYes);
             self.start_new_game(self.title_start_level);
         }
@@ -1251,35 +1304,99 @@ impl Game {
         }
     }
 
-    /// Interactive Rotary / Spinner Calibration Screen (`rotset` in `yak.s:3213`).
+    /// Interactive FightBox R5 Rotary / Spinner Calibration Screen (`rotset` in `yak.s:3213`).
     fn update_rotary_setup(&mut self, input: FrameInput) {
         self.cam = Camera {
             x: self.web.center_x * 0.65,
-            y: self.web.center_y * 0.35 + 4.0,
+            y: self.web.center_y * 0.35 + 6.0,
             z: -16.0,
             roll: 0.0,
             pitch: 0.0,
             yaw: 0.0,
         };
 
-        // Live pulse telemetry!
-        if input.raw_rotary_dx.abs() > 1e-4 {
+        // Live dual-axis pulse telemetry!
+        if input.raw_rotary_dx.abs() > 1e-4 || input.raw_rotary_dy.abs() > 1e-4 {
             self.cal_last_dx = input.raw_rotary_dx;
-            self.cal_total_pulses += input.raw_rotary_dx;
+            self.cal_last_dy = input.raw_rotary_dy;
+            self.cal_total_dx += input.raw_rotary_dx;
+            self.cal_total_dy += input.raw_rotary_dy;
+
+            if self.cal_wizard_active {
+                self.cal_wizard_dx += input.raw_rotary_dx;
+                self.cal_wizard_dy += input.raw_rotary_dy;
+            }
+
+            let raw_axis = match self.spinner_axis {
+                SpinnerAxis::X => input.raw_rotary_dx,
+                SpinnerAxis::Y => input.raw_rotary_dy,
+                SpinnerAxis::Auto => {
+                    if input.raw_rotary_dx.abs() >= input.raw_rotary_dy.abs() {
+                        input.raw_rotary_dx
+                    } else {
+                        input.raw_rotary_dy
+                    }
+                }
+            };
             let sign = if self.cal_invert { -1.0 } else { 1.0 };
-            let delta = input.raw_rotary_dx * self.cal_sensitivity * sign;
+            let delta = raw_axis * self.cal_sensitivity * sign * self.web.cw_sign();
             self.claw_lane_f = self.web.normalize_lane_f(self.claw_lane_f + delta);
         } else if self.rotary_lane_snap {
             let center = self.claw_lane_f.floor() + 0.5;
             self.claw_lane_f += (center - self.claw_lane_f) * 0.25;
         }
 
+        // One-Turn Auto-Calibration Wizard!
+        if self.cal_wizard_active {
+            if input.fire_pressed || input.start_pressed {
+                // Measure dominant axis & counts-per-revolution (1 full CW turn = 16 lanes!)
+                let (axis, counts) = match self.spinner_axis {
+                    SpinnerAxis::X => (SpinnerAxis::X, self.cal_wizard_dx),
+                    SpinnerAxis::Y => (SpinnerAxis::Y, self.cal_wizard_dy),
+                    SpinnerAxis::Auto => {
+                        if self.cal_wizard_dx.abs() >= self.cal_wizard_dy.abs() {
+                            (SpinnerAxis::X, self.cal_wizard_dx)
+                        } else {
+                            (SpinnerAxis::Y, self.cal_wizard_dy)
+                        }
+                    }
+                };
+                if counts.abs() >= 10.0 {
+                    self.spinner_axis = axis;
+                    self.cal_invert = counts < 0.0;
+                    self.cal_sensitivity = (16.0 / counts.abs()).clamp(0.0005, 0.25);
+                    self.spinner_mode = SpinnerMode::AlwaysOn;
+                    self.rotary_enabled = true;
+                    self.add_banner(
+                        format!("CALIBRATED! {} CPR", counts.abs().round() as i32),
+                        100,
+                    );
+                    self.pending_sounds.push(SoundEvent::VoiceExcellent);
+                } else {
+                    self.add_banner("NO SPIN DETECTED".into(), 70);
+                }
+                self.cal_wizard_active = false;
+            }
+            return;
+        }
+
+        if input.calibrate_pressed {
+            self.cal_wizard_active = true;
+            self.cal_wizard_dx = 0.0;
+            self.cal_wizard_dy = 0.0;
+            self.pending_sounds.push(SoundEvent::MenuBlip);
+            return;
+        }
+        if input.axis_pressed {
+            self.spinner_axis = self.spinner_axis.next();
+            self.pending_sounds.push(SoundEvent::MenuBlip);
+        }
         if input.left_pressed {
-            self.cal_sensitivity = (self.cal_sensitivity * 0.85).clamp(0.002, 0.25);
+            self.cal_sensitivity = (self.cal_sensitivity * 0.85).clamp(0.0005, 0.25);
             self.pending_sounds.push(SoundEvent::MenuBlip);
         }
         if input.right_pressed {
-            self.cal_sensitivity = (self.cal_sensitivity * 1.18).clamp(0.002, 0.25);
+            self.cal_sensitivity = (self.cal_sensitivity * 1.18).clamp(0.0005, 0.25);
             self.pending_sounds.push(SoundEvent::MenuBlip);
         }
         if input.invert_pressed {
@@ -1291,8 +1408,10 @@ impl Game {
             self.pending_sounds.push(SoundEvent::MenuBlip);
         }
         if input.fire_pressed {
-            self.cal_total_pulses = 0.0;
+            self.cal_total_dx = 0.0;
+            self.cal_total_dy = 0.0;
             self.cal_last_dx = 0.0;
+            self.cal_last_dy = 0.0;
             self.pending_sounds.push(SoundEvent::MenuBlip);
         }
         if input.start_pressed {
@@ -1302,6 +1421,8 @@ impl Game {
 
     pub fn save_rotary_and_exit(&mut self) {
         self.eeprom.rotary.enabled = self.rotary_enabled;
+        self.eeprom.rotary.mode = self.spinner_mode;
+        self.eeprom.rotary.axis = self.spinner_axis;
         self.eeprom.rotary.sensitivity = self.cal_sensitivity;
         self.eeprom.rotary.invert = self.cal_invert;
         self.eeprom.rotary.lane_snap = self.rotary_lane_snap;
@@ -1327,9 +1448,12 @@ impl Game {
     }
 
     fn update_claw_motion(&mut self, input: FrameInput) {
-        // Direct rotary/spinner control (`yak.s:13536`: `move.l rot_cum, 20(a6)`)
+        // Direct rotary/spinner control (`yak.s:13536`: `move.l rot_cum, 20(a6)`).
+        // Multiply by `web.cw_sign()` so spinning the FightBox R5 clockwise ALWAYS moves
+        // clockwise around closed webs and left-to-right across open webs!
         if self.rotary_enabled && input.rotary_delta.abs() > 1e-5 {
-            self.claw_lane_f = self.web.normalize_lane_f(self.claw_lane_f + input.rotary_delta);
+            let delta = input.rotary_delta * self.web.cw_sign();
+            self.claw_lane_f = self.web.normalize_lane_f(self.claw_lane_f + delta);
             self.claw_vel = 0.0;
             return;
         }
@@ -2951,44 +3075,77 @@ impl Game {
     }
 
     fn render_rotary_setup_overlay(&self, fb: &mut Framebuffer, assets: &Assets) {
-        fb.fill_rect_alpha(14, 8, 356, 86, 0x00000000, 190);
-        fb.draw_text_centered(assets, &AFONT, 12, "ROTARY CALIBRATION");
+        fb.fill_rect_alpha(8, 4, 368, 96, 0x00000000, 195);
+        fb.draw_text_centered(assets, &AFONT, 6, "ROTARY CALIBRATION");
 
         let mode_s = format!(
-            "ROTARY: {} (R)   INVERT: {} (I)",
-            if self.rotary_enabled { "ON " } else { "OFF" },
-            if self.cal_invert { "YES" } else { "NO " }
+            "MODE: {} (R)  AXIS: {} (A)",
+            self.spinner_mode.label(),
+            self.spinner_axis.label()
         );
-        fb.draw_text_centered(assets, &CFONT, 36, &mode_s);
+        fb.draw_text_centered(assets, &CFONT, 28, &mode_s);
 
         let sens_s = format!(
-            "SENS: {:.4} (<LEFT/RIGHT>)  SNAP: {} (S)",
+            "SENS:{:.4}(L/R) INV:{}(I) SNAP:{}(S)",
             self.cal_sensitivity,
-            if self.rotary_lane_snap { "ON " } else { "OFF" }
+            if self.cal_invert { "Y" } else { "N" },
+            if self.rotary_lane_snap { "Y" } else { "N" }
         );
-        fb.draw_text_centered(assets, &CFONT, 50, &sens_s);
+        fb.draw_text_centered(assets, &CFONT, 41, &sens_s);
 
-        let pulse_s = format!(
-            "PULSES: {:+7.0}  LAST DX: {:+5.0} (SPC:CLR)",
-            self.cal_total_pulses, self.cal_last_dx
-        );
-        fb.draw_text_centered(assets, &CFONT, 64, &pulse_s);
-
-        let ppr = if self.cal_sensitivity > 1e-4 {
+        let ppr = if self.cal_sensitivity > 1e-5 {
             (16.0 / self.cal_sensitivity).round() as i32
         } else {
             0
         };
-        let rev_s = format!("EST. {} PULSES / FULL WEB REV", ppr);
-        fb.draw_text_centered(assets, &CFONT, 78, &rev_s);
-
-        fb.fill_rect_alpha(28, 212, 328, 22, 0x00000000, 185);
-        fb.draw_text_centered(
-            assets,
-            &CFONT,
-            219,
-            "SPIN DIAL TO TEST CLAW - ENTER TO SAVE",
+        let pulse_s = format!(
+            "DX:{:+.0} DY:{:+.0}  CPR:{} (C/B1:1-TURN)",
+            self.cal_total_dx, self.cal_total_dy, ppr
         );
+        fb.draw_text_centered(assets, &CFONT, 54, &pulse_s);
+
+        // Live FightBox R5 USB joystick status & Sanwa button monitor!
+        let pad_label = if self.pad_connected {
+            let short_name: String = self.pad_name.chars().take(24).collect();
+            format!("PAD: {}", short_name.to_uppercase())
+        } else {
+            "PAD: NOT DETECTED (MOUSE/KEY OK)".to_string()
+        };
+        fb.draw_text_centered(assets, &CFONT, 68, &pad_label);
+
+        let mut btns = String::from("BTNS:");
+        for &b in &[0u8, 1, 2, 3, 8, 9] {
+            if (self.pad_held_mask & (1u32 << b)) != 0 {
+                btns.push_str(&format!(" [B{}]", b));
+            } else {
+                btns.push_str(&format!("  B{} ", b));
+            }
+        }
+        fb.draw_text_centered(assets, &CFONT, 82, &btns);
+
+        if self.cal_wizard_active {
+            fb.fill_rect_alpha(20, 178, 344, 54, 0x00000000, 215);
+            fb.draw_text_centered(assets, &CFONT, 186, "SPIN KNOB 1 FULL TURN CLOCKWISE");
+            let prog = format!(
+                "CAPTURED DX:{:+.0}  DY:{:+.0}",
+                self.cal_wizard_dx, self.cal_wizard_dy
+            );
+            fb.draw_text_centered(assets, &CFONT, 200, &prog);
+            fb.draw_text_centered(assets, &CFONT, 214, "THEN PRESS FIRE / B0 / ENTER");
+        } else {
+            fb.fill_rect_alpha(18, 212, 348, 22, 0x00000000, 185);
+            fb.draw_text_centered(
+                assets,
+                &CFONT,
+                219,
+                "B0:FIRE B1:ZAP B2/3:JUMP B8:STRT B9:CAL",
+            );
+        }
+
+        for (i, b) in self.banners.iter().enumerate() {
+            let y = 104 + (i as i32 * 22) + b.y_offset as i32;
+            fb.draw_text_centered(assets, &AFONT, y, &b.text);
+        }
     }
 }
 

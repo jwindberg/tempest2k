@@ -87,6 +87,14 @@ pub fn cry16_to_xrgb(cry: u16) -> u32 {
     (red << 16) | (grn << 8) | blu
 }
 
+/// Convert a CRY color byte (`c << 4 | r`) to its base `(red, green, blue)` chromaticity (0..255).
+#[inline]
+pub fn cry_chroma_rgb(color: u8) -> (u32, u32, u32) {
+    let c = ((color >> 4) & 0xF) as usize;
+    let r = (color & 0xF) as usize;
+    (CRY_RED[c][r] as u32, CRY_GREEN[c][r] as u32, CRY_BLUE[c][r] as u32)
+}
+
 /// Convert a CRY color byte (`c << 4 | r`) and 8-bit intensity (`0..=255`) to XRGB (`0x00RRGGBB`).
 #[inline]
 pub fn cry_to_xrgb(color: u8, intensity: u8) -> u32 {
@@ -102,12 +110,13 @@ pub fn add_xrgb(dst: u32, src: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Linearly blend `src` over `dst` by `alpha` (`0..=255`).
+/// Fast bitshift linear blend of `src` over `dst` by `alpha` (`0..=255`, zero integer divisions!).
 #[inline]
 pub fn lerp_xrgb(dst: u32, src: u32, alpha: u32) -> u32 {
-    let inv = 255 - alpha;
-    let r = ((((dst >> 16) & 0xFF) * inv + ((src >> 16) & 0xFF) * alpha) / 255).min(255);
-    let g = ((((dst >> 8) & 0xFF) * inv + ((src >> 8) & 0xFF) * alpha) / 255).min(255);
-    let b = (((dst & 0xFF) * inv + (src & 0xFF) * alpha) / 255).min(255);
+    let a = alpha + (alpha >> 7); // maps 0..=255 -> 0..=256 so 255 = 100%
+    let inv = 256 - a;
+    let r = (((dst >> 16) & 0xFF) * inv + ((src >> 16) & 0xFF) * a) >> 8;
+    let g = (((dst >> 8) & 0xFF) * inv + ((src >> 8) & 0xFF) * a) >> 8;
+    let b = ((dst & 0xFF) * inv + (src & 0xFF) * a) >> 8;
     (r << 16) | (g << 8) | b
 }
