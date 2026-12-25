@@ -9,7 +9,7 @@ use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::game::FrameInput;
-use crate::gamepad::GamepadButtonEvent;
+use crate::gamepad::{GamepadAxes, GamepadButtonEvent, PadLayout};
 use crate::highscores::SpinnerAxis;
 
 pub struct InputState {
@@ -17,6 +17,11 @@ pub struct InputState {
     right: bool,
     up: bool,
     down: bool,
+    pad_left: bool,
+    pad_right: bool,
+    pad_up: bool,
+    pad_down: bool,
+    pad_layout: PadLayout,
     fire_key: bool,
     fire_mouse: bool,
     fire_pad: bool,
@@ -70,6 +75,11 @@ impl InputState {
             right: false,
             up: false,
             down: false,
+            pad_left: false,
+            pad_right: false,
+            pad_up: false,
+            pad_down: false,
+            pad_layout: PadLayout::ArcadeSpinner,
             fire_key: false,
             fire_mouse: false,
             fire_pad: false,
@@ -307,14 +317,32 @@ impl InputState {
         }
     }
 
-    /// Process USB joystick / FightBox R5 Sanwa push button events (`b0, b1, b2, b3, b8, b9`).
-    ///
-    /// Default FightBox R5 layout for Tempest 2000:
-    /// - `b0`: Fire (and Confirm / Calibration trigger in menus)
-    /// - `b1`: Superzapper (and 1-turn calibration trigger in F2)
-    /// - `b2` / `b3`: Jump (both side action buttons dedicated to Jump!)
-    /// - `b8`: Start game (on Title / Game Over / Scores) or Pause (in gameplay)
-    /// - `b9`: Open/Close Rotary Calibration (`F2`)
+    /// Process USB gamepad D-pad / analog stick axes and update detected controller layout.
+    pub fn handle_gamepad_axes(&mut self, axes: GamepadAxes) {
+        self.pad_layout = axes.layout;
+        self.pad_left = axes.left;
+        self.pad_right = axes.right;
+        self.pad_up = axes.up;
+        self.pad_down = axes.down;
+        if axes.menu_left {
+            self.left_pressed = true;
+            self.any_input = true;
+        }
+        if axes.menu_right {
+            self.right_pressed = true;
+            self.any_input = true;
+        }
+        if axes.menu_up {
+            self.up_pressed = true;
+            self.any_input = true;
+        }
+        if axes.menu_down {
+            self.down_pressed = true;
+            self.any_input = true;
+        }
+    }
+
+    /// Process USB joystick / gamepad / FightBox R5 Sanwa push button events.
     pub fn handle_gamepad_events(
         &mut self,
         events: &[GamepadButtonEvent],
@@ -324,44 +352,142 @@ impl InputState {
         for &ev in events {
             if ev.pressed {
                 self.any_input = true;
-                self.pad_used = true;
+                if self.pad_layout == PadLayout::ArcadeSpinner {
+                    self.pad_used = true;
+                }
             }
-            match ev.button {
-                0 => {
-                    if ev.pressed {
-                        self.space_pressed = true;
-                    }
-                }
-                1 => {
-                    if ev.pressed {
-                        self.superzapper_pressed = true;
-                        self.calibrate_pressed = true;
-                    }
-                }
-                2 | 3 => {
-                    if ev.pressed {
-                        self.jump_pressed = true;
-                    }
-                }
-                4 | 8 => {
-                    if ev.pressed {
-                        if in_gameplay {
-                            self.pause_pressed = true;
-                        } else {
-                            self.start_pressed = true;
+            match self.pad_layout {
+                PadLayout::ArcadeSpinner => {
+                    // Default FightBox R5 layout for Tempest 2000:
+                    // - b0:      Fire (and Confirm / Calibration trigger in menus)
+                    // - b1:      Superzapper (and 1-turn calibration trigger in F2)
+                    // - b2 / b3: Jump
+                    // - b4 / b8: Start game (Title/Scores) or Pause (in gameplay)
+                    // - b9:      Open/Close Rotary Calibration (F2)
+                    match ev.button {
+                        0 => {
+                            if ev.pressed {
+                                self.space_pressed = true;
+                            }
                         }
+                        1 => {
+                            if ev.pressed {
+                                self.superzapper_pressed = true;
+                                self.calibrate_pressed = true;
+                            }
+                        }
+                        2 | 3 => {
+                            if ev.pressed {
+                                self.jump_pressed = true;
+                            }
+                        }
+                        4 | 8 => {
+                            if ev.pressed {
+                                if in_gameplay {
+                                    self.pause_pressed = true;
+                                } else {
+                                    self.start_pressed = true;
+                                }
+                            }
+                        }
+                        9 => {
+                            if ev.pressed {
+                                self.f2_pressed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                9 => {
-                    if ev.pressed {
-                        self.f2_pressed = true;
+                PadLayout::Retro10Btn => {
+                    // Retro-Bit Sega / SNES / SWITCH CO.,LTD. 10-button USB pad (0079:0011):
+                    // - b2 (B) / b3 (Y): Fire (held + pressed)
+                    // - b1 (A) / b5 (R): Jump
+                    // - b0 (X) / b4 (L): Superzapper (and 1-turn calibration trigger in F2)
+                    // - b9 (Start):      Start game (Title/Scores) or Pause (in gameplay)
+                    // - b8 (Select):     Cycle game mode (Tab) on Title
+                    match ev.button {
+                        2 | 3 => {
+                            if ev.pressed {
+                                self.space_pressed = true;
+                            }
+                        }
+                        1 | 5 => {
+                            if ev.pressed {
+                                self.jump_pressed = true;
+                            }
+                        }
+                        0 | 4 => {
+                            if ev.pressed {
+                                self.superzapper_pressed = true;
+                                self.calibrate_pressed = true;
+                            }
+                        }
+                        9 => {
+                            if ev.pressed {
+                                if in_gameplay {
+                                    self.pause_pressed = true;
+                                } else {
+                                    self.start_pressed = true;
+                                }
+                            }
+                        }
+                        8 => {
+                            if ev.pressed && !in_gameplay {
+                                self.tab_pressed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                PadLayout::Modern => {
+                    // Standard Xbox / PlayStation / Switch Pro USB gamepad:
+                    // - b0 (A/Cross) / b2 (X/Square): Fire (held + pressed)
+                    // - b1 (B/Circle) / b5 (RB):      Jump
+                    // - b3 (Y/Triangle) / b4 (LB):    Superzapper (and calibration trigger in F2)
+                    // - b7 / b9 (Start/Menu):         Start game (Title/Scores) or Pause (in gameplay)
+                    // - b6 / b8 (Back/Select):        Cycle game mode (Tab) on Title
+                    match ev.button {
+                        0 | 2 => {
+                            if ev.pressed {
+                                self.space_pressed = true;
+                            }
+                        }
+                        1 | 5 => {
+                            if ev.pressed {
+                                self.jump_pressed = true;
+                            }
+                        }
+                        3 | 4 => {
+                            if ev.pressed {
+                                self.superzapper_pressed = true;
+                                self.calibrate_pressed = true;
+                            }
+                        }
+                        7 | 9 => {
+                            if ev.pressed {
+                                if in_gameplay {
+                                    self.pause_pressed = true;
+                                } else {
+                                    self.start_pressed = true;
+                                }
+                            }
+                        }
+                        6 | 8 => {
+                            if ev.pressed && !in_gameplay {
+                                self.tab_pressed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
-        // Continuous held-fire for primary Sanwa Fire button (`b0`)
-        self.fire_pad = (held_mask & (1 << 0)) != 0;
+        // Continuous held-fire for primary Fire button(s) of the active controller layout
+        self.fire_pad = match self.pad_layout {
+            PadLayout::ArcadeSpinner => (held_mask & (1 << 0)) != 0,
+            PadLayout::Retro10Btn => (held_mask & ((1 << 2) | (1 << 3))) != 0,
+            PadLayout::Modern => (held_mask & ((1 << 0) | (1 << 2))) != 0,
+        };
     }
 
     /// Feed raw HID relative X/Y motion `(dx, dy)` from `DeviceEvent::MouseMotion`.
@@ -409,10 +535,10 @@ impl InputState {
         let rotary_delta = raw_axis * self.rotary_sensitivity * sign;
 
         FrameInput {
-            left: self.left,
-            right: self.right,
-            up: self.up,
-            down: self.down,
+            left: self.left || self.pad_left,
+            right: self.right || self.pad_right,
+            up: self.up || self.pad_up,
+            down: self.down || self.pad_down,
             fire: self.fire_key || self.fire_mouse || self.fire_pad,
             fire_pressed: std::mem::take(&mut self.space_pressed),
             superzapper_pressed: std::mem::take(&mut self.superzapper_pressed),

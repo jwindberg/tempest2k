@@ -1,11 +1,26 @@
-//! Zero-dependency cross-platform USB joystick / arcade button driver.
+//! Zero-dependency cross-platform USB joystick, gamepad, and arcade button driver.
 //!
-//! Specifically supports the **FightBox R5 USB Arcade Spinner Controller** (Arduino Pro Micro
-//! exposing a USB mouse for the Omron optical encoder + a 10-button USB joystick for the
-//! Sanwa OBSF-24/30 push buttons), as well as any standard USB arcade encoder or gamepad:
+//! Supports:
+//! - Standard USB gamepads (retro 2-axis 10-button pads like `SWITCH CO.,LTD. USB Gamepad`
+//!   `0079:0011` / Retro-Bit Sega/SNES, as well as modern dual-stick Xbox / PlayStation /
+//!   Switch Pro controllers with D-pad + analog sticks)
+//! - **FightBox R5 USB Arcade Spinner Controller** (Arduino Pro Micro exposing a USB mouse for
+//!   the Omron optical encoder + a 10-button USB joystick for the Sanwa OBSF-24/30 push buttons)
 //! - **Linux**: non-blocking `/dev/input/js0..js7` kernel joystick interface (`js_event`)
 //! - **Windows**: `winmm.dll` `joyGetPosEx` multimedia joystick API (`JOYSTICKID1..16`)
-//! - **macOS**: `IOKit` `IOHIDManager` USB HID joystick/gamepad button polling
+//! - **macOS**: `IOKit` `IOHIDManager` USB HID joystick/gamepad polling
+
+/// Detected controller button layout for default action mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadLayout {
+    /// FightBox R5 / Arduino Pro Micro arcade spinner button box (0 axes).
+    #[default]
+    ArcadeSpinner,
+    /// 2-axis, <=10-button retro USB gamepad (e.g. `SWITCH CO.,LTD. USB Gamepad` `0079:0011`).
+    Retro10Btn,
+    /// Modern dual-stick USB gamepad (Xbox / PlayStation / Switch Pro).
+    Modern,
+}
 
 /// One button transition reported by a connected USB joystick / arcade controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,9 +29,23 @@ pub struct GamepadButtonEvent {
     pub pressed: bool,
 }
 
+/// Directional (D-pad / analog stick) snapshot and active controller layout for the current frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadAxes {
+    pub left: bool,
+    pub right: bool,
+    pub up: bool,
+    pub down: bool,
+    pub menu_left: bool,
+    pub menu_right: bool,
+    pub menu_up: bool,
+    pub menu_down: bool,
+    pub layout: PadLayout,
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::GamepadButtonEvent;
+    use super::{GamepadAxes, GamepadButtonEvent, PadLayout};
     use std::fs::{File, OpenOptions};
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -24,7 +53,10 @@ mod platform {
 
     const O_NONBLOCK: i32 = 0x800;
     const JS_EVENT_BUTTON: u8 = 0x01;
+    const JS_EVENT_AXIS: u8 = 0x02;
     const JS_EVENT_INIT: u8 = 0x80;
+    const DIR_THRESH: f32 = 0.35;
+    const MENU_THRESH: f32 = 0.55;
 
     // Linux ioctl `JSIOCGNAME(len)`: _IOC(_IOC_READ, 'j', 0x13, len)
     // For len = 128 (0x80): (2 << 30) | (128 << 16) | (b'j' << 8) | 0x13 = 0x80806A13
@@ -38,11 +70,32 @@ mod platform {
         index: usize,
         file: File,
         name: String,
+        is_spinner_name: bool,
+        axes: [f32; 16],
+        max_axis_seen: usize,
+        max_btn_seen: usize,
+        buttons_held: u32,
+    }
+
+    impl JsDevice {
+        fn layout(&self) -> PadLayout {
+            if self.is_spinner_name || self.max_axis_seen == 0 {
+                PadLayout::ArcadeSpinner
+            } else if self.max_axis_seen <= 2 && self.max_btn_seen <= 10 {
+                PadLayout::Retro10Btn
+            } else {
+                PadLayout::Modern
+            }
+        }
     }
 
     pub struct GamepadPoller {
         devices: Vec<JsDevice>,
         buttons_held: u32,
+        axes_state: GamepadAxes,
+        active_layout: PadLayout,
+        prev_dir: (i8, i8),
+        repeat_timer: u32,
         rescan_counter: u32,
     }
 
@@ -51,9 +104,14 @@ mod platform {
             let mut p = Self {
                 devices: Vec::new(),
                 buttons_held: 0,
+                axes_state: GamepadAxes::default(),
+                active_layout: PadLayout::ArcadeSpinner,
+                prev_dir: (0, 0),
+                repeat_timer: 0,
                 rescan_counter: 0,
             };
             p.scan();
+            let _ = p.poll();
             p
         }
 
@@ -80,25 +138,34 @@ mod platform {
                         format!("USB JOYSTICK {idx}")
                     }
                 };
+                let upper = name.to_ascii_uppercase();
+                let is_spinner_name = upper.contains("ARDUINO")
+                    || upper.contains("FIGHTBOX")
+                    || upper.contains("SPINNER");
                 self.devices.push(JsDevice {
                     index: idx,
                     file,
                     name,
+                    is_spinner_name,
+                    axes: [0.0; 16],
+                    max_axis_seen: 0,
+                    max_btn_seen: 0,
+                    buttons_held: 0,
                 });
             }
         }
 
         pub fn poll(&mut self) -> Vec<GamepadButtonEvent> {
             self.rescan_counter = self.rescan_counter.wrapping_add(1);
-            // Hot-plug scan every ~3 seconds ONLY when no USB controller is currently connected,
-            // avoiding 7 unnecessary `/dev/input/js*` open() syscalls every second during gameplay!
-            if self.devices.is_empty() && self.rescan_counter % 180 == 0 {
+            // Hot-plug scan every ~3 seconds so plugging in a gamepad or spinner works anytime
+            if self.rescan_counter % 180 == 0 {
                 self.scan();
             }
 
             let mut events = Vec::new();
             let mut buf = [0u8; 8];
             let mut disconnected = Vec::new();
+            let mut event_layout: Option<PadLayout> = None;
 
             for (di, dev) in self.devices.iter_mut().enumerate() {
                 loop {
@@ -106,22 +173,42 @@ mod platform {
                         Ok(8) => {
                             let value = i16::from_le_bytes([buf[4], buf[5]]);
                             let kind = buf[6];
-                            let number = buf[7];
-                            if (kind & JS_EVENT_BUTTON) != 0 && number < 32 {
-                                let is_init = (kind & JS_EVENT_INIT) != 0;
-                                let pressed = value != 0;
-                                let bit = 1u32 << number;
-                                if pressed {
-                                    self.buttons_held |= bit;
-                                } else {
-                                    self.buttons_held &= !bit;
+                            let is_init = (kind & JS_EVENT_INIT) != 0;
+                            let ev_type = kind & !JS_EVENT_INIT;
+                            let number = buf[7] as usize;
+                            match ev_type {
+                                JS_EVENT_BUTTON if number < 32 => {
+                                    if number + 1 > dev.max_btn_seen {
+                                        dev.max_btn_seen = number + 1;
+                                    }
+                                    let pressed = value != 0;
+                                    let bit = 1u32 << number;
+                                    if pressed {
+                                        dev.buttons_held |= bit;
+                                    } else {
+                                        dev.buttons_held &= !bit;
+                                    }
+                                    if !is_init {
+                                        if pressed {
+                                            event_layout = Some(dev.layout());
+                                        }
+                                        events.push(GamepadButtonEvent {
+                                            button: number as u8,
+                                            pressed,
+                                        });
+                                    }
                                 }
-                                if !is_init {
-                                    events.push(GamepadButtonEvent {
-                                        button: number,
-                                        pressed,
-                                    });
+                                JS_EVENT_AXIS if number < dev.axes.len() => {
+                                    if number + 1 > dev.max_axis_seen {
+                                        dev.max_axis_seen = number + 1;
+                                    }
+                                    let norm = (value as f32 / 32767.0).clamp(-1.0, 1.0);
+                                    dev.axes[number] = norm;
+                                    if !is_init && norm.abs() > DIR_THRESH {
+                                        event_layout = Some(dev.layout());
+                                    }
                                 }
+                                _ => {}
                             }
                         }
                         Ok(_) => break,
@@ -137,10 +224,100 @@ mod platform {
             for &di in disconnected.iter().rev() {
                 self.devices.remove(di);
             }
-            if self.devices.is_empty() {
-                self.buttons_held = 0;
+
+            let mut combined_mask = 0u32;
+            let mut mx = 0.0f32;
+            let mut my = 0.0f32;
+            for dev in &self.devices {
+                combined_mask |= dev.buttons_held;
+                if dev.max_axis_seen > 0 {
+                    let mut dx = dev.axes[0];
+                    let mut dy = dev.axes[1];
+                    if dev.max_axis_seen >= 8 {
+                        if dev.axes[6].abs() > dx.abs() {
+                            dx = dev.axes[6];
+                        }
+                        if dev.axes[7].abs() > dy.abs() {
+                            dy = dev.axes[7];
+                        }
+                    }
+                    if dx.abs() > mx.abs() {
+                        mx = dx;
+                    }
+                    if dy.abs() > my.abs() {
+                        my = dy;
+                    }
+                }
             }
+            self.buttons_held = combined_mask;
+
+            if let Some(lay) = event_layout {
+                self.active_layout = lay;
+            } else if self.devices.is_empty() {
+                self.active_layout = PadLayout::ArcadeSpinner;
+            } else if !self.devices.iter().any(|d| d.layout() == self.active_layout) {
+                self.active_layout = self.devices[0].layout();
+            }
+
+            let dir_x: i8 = if mx < -MENU_THRESH {
+                -1
+            } else if mx > MENU_THRESH {
+                1
+            } else {
+                0
+            };
+            let dir_y: i8 = if my < -MENU_THRESH {
+                -1
+            } else if my > MENU_THRESH {
+                1
+            } else {
+                0
+            };
+            let cur_dir = (dir_x, dir_y);
+
+            let mut menu_left = false;
+            let mut menu_right = false;
+            let mut menu_up = false;
+            let mut menu_down = false;
+
+            if cur_dir != self.prev_dir {
+                menu_left = dir_x < 0;
+                menu_right = dir_x > 0;
+                menu_up = dir_y < 0;
+                menu_down = dir_y > 0;
+                self.repeat_timer = 18;
+            } else if cur_dir != (0, 0) {
+                if self.repeat_timer == 0 {
+                    menu_left = dir_x < 0;
+                    menu_right = dir_x > 0;
+                    menu_up = dir_y < 0;
+                    menu_down = dir_y > 0;
+                    self.repeat_timer = 6;
+                } else {
+                    self.repeat_timer -= 1;
+                }
+            } else {
+                self.repeat_timer = 0;
+            }
+            self.prev_dir = cur_dir;
+
+            self.axes_state = GamepadAxes {
+                left: mx < -DIR_THRESH,
+                right: mx > DIR_THRESH,
+                up: my < -DIR_THRESH,
+                down: my > DIR_THRESH,
+                menu_left,
+                menu_right,
+                menu_up,
+                menu_down,
+                layout: self.active_layout,
+            };
+
             events
+        }
+
+        pub fn axes(&self) -> GamepadAxes {
+            self.axes_state
         }
 
         pub fn is_connected(&self) -> bool {
@@ -151,10 +328,7 @@ mod platform {
             // Prefer Arduino / FightBox / Spinner device name if multiple joysticks exist
             self.devices
                 .iter()
-                .find(|d| {
-                    let u = d.name.to_ascii_uppercase();
-                    u.contains("ARDUINO") || u.contains("FIGHTBOX") || u.contains("SPINNER")
-                })
+                .find(|d| d.is_spinner_name)
                 .or_else(|| self.devices.first())
                 .map(|d| d.name.as_str())
         }
@@ -167,7 +341,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::GamepadButtonEvent;
+    use super::{GamepadAxes, GamepadButtonEvent, PadLayout};
 
     #[repr(C)]
     struct JoyInfoEx {
@@ -186,7 +360,9 @@ mod platform {
         dw_reserved2: u32,
     }
 
-    const JOY_RETURNBUTTONS: u32 = 0x0000_0080;
+    const JOY_RETURNALL: u32 = 0x0000_00FF;
+    const DIR_THRESH: f32 = 0.35;
+    const MENU_THRESH: f32 = 0.55;
 
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -196,6 +372,9 @@ mod platform {
     pub struct GamepadPoller {
         prev_mask: u32,
         connected: bool,
+        axes_state: GamepadAxes,
+        prev_dir: (i8, i8),
+        repeat_timer: u32,
     }
 
     impl GamepadPoller {
@@ -203,6 +382,9 @@ mod platform {
             let mut p = Self {
                 prev_mask: 0,
                 connected: false,
+                axes_state: GamepadAxes::default(),
+                prev_dir: (0, 0),
+                repeat_timer: 0,
             };
             let _ = p.poll();
             p
@@ -211,19 +393,21 @@ mod platform {
         pub fn poll(&mut self) -> Vec<GamepadButtonEvent> {
             let mut mask = 0u32;
             let mut any_ok = false;
+            let mut mx = 0.0f32;
+            let mut my = 0.0f32;
             for joy_id in 0..16u32 {
                 let mut info = JoyInfoEx {
                     dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
-                    dw_flags: JOY_RETURNBUTTONS,
-                    dw_xpos: 0,
-                    dw_ypos: 0,
-                    dw_zpos: 0,
-                    dw_rpos: 0,
-                    dw_upos: 0,
-                    dw_vpos: 0,
+                    dw_flags: JOY_RETURNALL,
+                    dw_xpos: 32768,
+                    dw_ypos: 32768,
+                    dw_zpos: 32768,
+                    dw_rpos: 32768,
+                    dw_upos: 32768,
+                    dw_vpos: 32768,
                     dw_buttons: 0,
                     dw_button_number: 0,
-                    dw_pov: 0,
+                    dw_pov: 0xFFFF,
                     dw_reserved1: 0,
                     dw_reserved2: 0,
                 };
@@ -231,9 +415,84 @@ mod platform {
                 if rc == 0 {
                     any_ok = true;
                     mask |= info.dw_buttons;
+                    let mut dx = ((info.dw_xpos as f32) - 32767.5) / 32767.5;
+                    let mut dy = ((info.dw_ypos as f32) - 32767.5) / 32767.5;
+                    if info.dw_pov < 36000 {
+                        let deg = info.dw_pov;
+                        if (4500..=13500).contains(&deg) {
+                            dx = 1.0;
+                        } else if (22500..=31500).contains(&deg) {
+                            dx = -1.0;
+                        }
+                        if deg <= 4500 || deg >= 31500 {
+                            dy = -1.0;
+                        } else if (13500..=22500).contains(&deg) {
+                            dy = 1.0;
+                        }
+                    }
+                    if dx.abs() > mx.abs() {
+                        mx = dx;
+                    }
+                    if dy.abs() > my.abs() {
+                        my = dy;
+                    }
                 }
             }
             self.connected = any_ok;
+
+            let dir_x: i8 = if mx < -MENU_THRESH {
+                -1
+            } else if mx > MENU_THRESH {
+                1
+            } else {
+                0
+            };
+            let dir_y: i8 = if my < -MENU_THRESH {
+                -1
+            } else if my > MENU_THRESH {
+                1
+            } else {
+                0
+            };
+            let cur_dir = (dir_x, dir_y);
+            let (mut ml, mut mr, mut mu, mut md) = (false, false, false, false);
+            if cur_dir != self.prev_dir {
+                ml = dir_x < 0;
+                mr = dir_x > 0;
+                mu = dir_y < 0;
+                md = dir_y > 0;
+                self.repeat_timer = 18;
+            } else if cur_dir != (0, 0) {
+                if self.repeat_timer == 0 {
+                    ml = dir_x < 0;
+                    mr = dir_x > 0;
+                    mu = dir_y < 0;
+                    md = dir_y > 0;
+                    self.repeat_timer = 6;
+                } else {
+                    self.repeat_timer -= 1;
+                }
+            } else {
+                self.repeat_timer = 0;
+            }
+            self.prev_dir = cur_dir;
+
+            self.axes_state = GamepadAxes {
+                left: mx < -DIR_THRESH,
+                right: mx > DIR_THRESH,
+                up: my < -DIR_THRESH,
+                down: my > DIR_THRESH,
+                menu_left: ml,
+                menu_right: mr,
+                menu_up: mu,
+                menu_down: md,
+                layout: if mx.abs() > DIR_THRESH || my.abs() > DIR_THRESH {
+                    PadLayout::Modern
+                } else {
+                    self.axes_state.layout
+                },
+            };
+
             let mut events = Vec::new();
             let diff = mask ^ self.prev_mask;
             if diff != 0 {
@@ -249,6 +508,10 @@ mod platform {
                 self.prev_mask = mask;
             }
             events
+        }
+
+        pub fn axes(&self) -> GamepadAxes {
+            self.axes_state
         }
 
         pub fn is_connected(&self) -> bool {
@@ -507,6 +770,10 @@ mod platform {
             events
         }
 
+        pub fn axes(&self) -> super::GamepadAxes {
+            super::GamepadAxes::default()
+        }
+
         pub fn is_connected(&self) -> bool {
             self.connected
         }
@@ -538,7 +805,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod platform {
-    use super::GamepadButtonEvent;
+    use super::{GamepadAxes, GamepadButtonEvent};
     pub struct GamepadPoller;
     impl GamepadPoller {
         pub fn new() -> Self {
@@ -546,6 +813,9 @@ mod platform {
         }
         pub fn poll(&mut self) -> Vec<GamepadButtonEvent> {
             Vec::new()
+        }
+        pub fn axes(&self) -> GamepadAxes {
+            GamepadAxes::default()
         }
         pub fn is_connected(&self) -> bool {
             false
